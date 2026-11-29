@@ -33,6 +33,7 @@
 #include "gui_events.h"
 #include "i18n.h"
 #include "iradio_list.h"
+#include "iradio_local.h"
 #include "key_input.h"
 #include "msg_box.h"
 #include "radio.h"
@@ -65,7 +66,7 @@
 #define CC_FILE     BOARD_DATA "/iradio/country"
 #define STATUS_FILE "/tmp/x6100-iradio.status"      /* the helper's state (rootfs/usr/sbin/x6100-iradio) */
 #define FFMPEG      "/usr/bin/ffmpeg"               /* the helper's decoder of every format but MP3, when there */
-#define MAX_ST      150         /* stations a list: the helper gives 100 at most, the favourites up to this */
+#define MAX_ST      450         /* stations a list: helper <=100, built-in category up to 406, favourites up to this */
 #define MAX_CC      300         /* countries */
 #define OUT_MAX     (128 * 1024)    /* the helper's answer, at most */
 #define STALL_MS    3000        /* the speaker taking nothing for this long: stopped, with a word */
@@ -78,8 +79,11 @@
 
 extern char **environ;
 
-typedef enum { L_FAV, L_COUNTRY, L_TOP, L_SEARCH } list_kind_t;
+typedef enum { L_FAV, L_COUNTRY, L_TOP, L_SEARCH, L_LOCAL } list_kind_t;
 typedef enum { F_LIST, F_COUNTRIES } fetch_what_t;
+
+/* Built-in local stations: two-level browse (region/type) then the station list */
+typedef enum { LP_REGION, LP_TYPE, LP_STATIONS } local_phase_t;
 typedef enum { P_IDLE, P_CONNECTING, P_PLAYING, P_ERROR } play_state_t;
 typedef enum { END_USER, END_TX, END_HELPER, END_STALL, END_WRITE, END_SPAWN } play_end_t;
 
@@ -98,6 +102,10 @@ static iradio_country_t countries[MAX_CC];
 static int              countries_n, cc_sel;
 static bool             picking;            /* the table shows the countries */
 static bool             kbd_open;           /* the search's text popup */
+
+/* Local (built-in) stations: the browse phase and the current filter */
+static local_phase_t local_phase = LP_REGION;
+static char          local_region[24], local_type[16];
 
 static iradio_station_t playing;            /* the station playing, or played last */
 static play_state_t     pstate;
@@ -633,6 +641,15 @@ static bool is_playing(const char *url) {
 static const char *list_title(void) {
     static char title[96];
 
+    if (kind == L_LOCAL) {
+        if (local_phase == LP_REGION) return _("Local · Region");
+        if (local_phase == LP_TYPE) {
+            snprintf(title, sizeof(title), "%s · %s", local_region, _("Type"));
+            return title;
+        }
+        snprintf(title, sizeof(title), "%s · %s", local_region, local_type);
+        return title;
+    }
     if (picking) {
         return _("Countries");
     }
@@ -703,7 +720,8 @@ static void table_fill(void) {
     for (int r = 0; r < n; r++) {
         if (picking) {
             lv_table_set_cell_value_fmt(table, r, 0, "%s", countries[r].name);
-            snprintf(info, sizeof(info), "%s  %u", countries[r].cc, countries[r].stations);
+            if (kind == L_LOCAL) snprintf(info, sizeof(info), "%u %s", countries[r].stations, _("stations"));
+            else snprintf(info, sizeof(info), "%s  %u", countries[r].cc, countries[r].stations);
         } else {
             const iradio_station_t *s = &list[r];
 
@@ -836,6 +854,127 @@ static void open_picker(void) {
     show();
 }
 
+/* ---- Built-in local stations: region -> type -> stations ---- */
+
+/* Count stations matching a region and/or type ("" = any) */
+static int local_count(const char *region, const char *type) {
+    int total = iradio_local_count();
+    int n = 0;
+    for (int i = 0; i < total && n < MAX_ST; i++) {
+        local_station_t st;
+        if (!iradio_local_get(i, &st)) continue;
+        if (region[0] && strcmp(region, st.region)) continue;
+        if (type[0] && strcmp(type, st.type)) continue;
+        n++;
+    }
+    return n;
+}
+
+/* Fill list[] with the stations matching region/type, mapped into the normal station struct */
+static int local_filter_fill(const char *region, const char *type, iradio_station_t *out, int max) {
+    int total = iradio_local_count();
+    int n = 0;
+    for (int i = 0; i < total && n < max; i++) {
+        local_station_t st;
+        if (!iradio_local_get(i, &st)) continue;
+        if (region[0] && strcmp(region, st.region)) continue;
+        if (type[0] && strcmp(type, st.type)) continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "%s", st.name);
+        snprintf(out[n].url, sizeof(out[n].url), "%s", st.url);
+        /* Codec from the address extension so iradio_info/playable show it correctly */
+        const char *u = st.url;
+        const char *ext = strstr(u, ".m3u8");
+        if (ext) snprintf(out[n].codec, sizeof(out[n].codec), "HLS");
+        else if (strstr(u, ".mp3")) snprintf(out[n].codec, sizeof(out[n].codec), "MP3");
+        /* cc (ISO code) is not applicable to the built-in Chinese list: leave empty */
+        n++;
+    }
+    return n;
+}
+
+/* Fill countries[] with the unique values of region or type. name[] holds the full
+ * UTF-8 value (cc[] is only 3 bytes and cannot hold Chinese); stations[] is the count. */
+static int local_fill_pick(bool regions) {
+    int n = 0;
+    int total = iradio_local_count();
+    for (int i = 0; i < total; i++) {
+        local_station_t st;
+        if (!iradio_local_get(i, &st)) continue;
+        const char *v = regions ? st.region : st.type;
+        if (!regions && local_region[0] && strcmp(local_region, st.region)) continue;
+        int k;
+        for (k = 0; k < n; k++) {
+            if (!strcmp(countries[k].name, v)) break;
+        }
+        if (k < n) continue;
+        if (n >= MAX_CC) break;
+        snprintf(countries[n].name, sizeof(countries[n].name), "%s", v);
+        countries[n].cc[0] = 0;
+        countries[n].stations = 0;
+        n++;
+    }
+    for (int k = 0; k < n; k++) {
+        countries[k].stations = regions ? local_count(countries[k].name, "")
+                                        : local_count(local_region, countries[k].name);
+    }
+    return n;
+}
+
+static void local_open_regions(void) {
+    local_phase  = LP_REGION;
+    local_region[0] = local_type[0] = 0;
+    countries_n  = local_fill_pick(true);
+    picking      = true;
+    cc_sel       = 0;
+    list_note[0] = 0;
+    show();
+}
+
+static void local_open_types(void) {
+    local_phase = LP_TYPE;
+    local_type[0] = 0;
+    countries_n = local_fill_pick(false);
+    picking     = true;
+    cc_sel      = 0;
+    show();
+}
+
+static void local_show_stations(void) {
+    local_phase  = LP_STATIONS;
+    picking      = false;
+    list_n       = local_filter_fill(local_region, local_type, list, MAX_ST);
+    sel          = 0;
+    list_note[0] = 0;
+    show();
+}
+
+/* A country/type row chosen, or a station: one step deeper, or play */
+static void local_pick(int i) {
+    if (i < 0 || i >= countries_n) return;
+    if (local_phase == LP_REGION) {
+        snprintf(local_region, sizeof(local_region), "%s", countries[i].name);
+        local_open_types();
+    } else if (local_phase == LP_TYPE) {
+        snprintf(local_type, sizeof(local_type), "%s", countries[i].name);
+        local_show_stations();
+    }
+}
+
+/* ESC from the local browse: one step back, or out to the lists */
+static bool local_back(void) {
+    if (kind != L_LOCAL) return false;
+    if (local_phase == LP_STATIONS) {
+        local_open_types();
+    } else if (local_phase == LP_TYPE) {
+        local_open_regions();
+    } else {
+        picking = false;
+        show_list(L_FAV);
+    }
+    return true;
+}
+
 static void show_list(list_kind_t k) {
     picking = false;
     kind    = k;
@@ -843,6 +982,10 @@ static void show_list(list_kind_t k) {
     sel     = 0;
     list_note[0] = 0;
     stop_fetch();
+    if (k == L_LOCAL) {
+        local_open_regions();
+        return;
+    }
     switch (k) {
         case L_FAV:
             load_favs();
@@ -887,7 +1030,8 @@ static void press(void) {
         return;
     }
     if (picking) {
-        pick_country(cc_sel);
+        if (kind == L_LOCAL) local_pick(cc_sel);
+        else pick_country(cc_sel);
     } else if (is_playing(list[sel].url)) {
         stop_play();
     } else {
@@ -936,7 +1080,9 @@ static void key_cb(lv_event_t *e) {
             press();
             break;
         case LV_KEY_ESC:    /* out of the countries to the list before, else the window closed */
-            if (picking && (kind != L_COUNTRY || country[0])) {
+            if (kind == L_LOCAL) {
+                local_back();
+            } else if (picking && (kind != L_COUNTRY || country[0])) {
                 show_list(kind);
             } else {
                 dialog_destruct();
@@ -1062,9 +1208,17 @@ static void list_cb(button_data_t *b) {
     if (kbd_shut()) {
         return;
     }
-    list_kind_t next = picking ? kind : (list_kind_t)((kind + 1) % 4);
+    /* Local is its own mode: List takes us back to the first online list */
+    if (kind == L_LOCAL) {
+        show_list(L_FAV);
+        return;
+    }
+    list_kind_t next = picking ? kind : (list_kind_t)((kind + 1) % 5);
 
     if (next == L_SEARCH && !query[0]) {
+        next = L_LOCAL;
+    }
+    if (next == L_LOCAL && !iradio_local_count()) {
         next = L_FAV;
     }
     show_list(next);
