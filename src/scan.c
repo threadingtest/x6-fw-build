@@ -10,7 +10,7 @@
 #include <string.h>
 
 #define HOLD_HYST_DB  3.0f      /* once stopped, it stays busy down to this much under the threshold */
-#define QUIET_RISE_DB 0.5f      /* the quiet level let up on every visit */
+#define QUIET_RISE_DB 0.3f      /* the quiet level let up on every visit (slower = more sensitive) */
 #define WAIT_MAX      3         /* dwells to wait for a first reading (a slow S-meter) */
 #define KNOWN_MIN     3         /* quiet levels known before a first visit counts on their median */
 
@@ -21,6 +21,7 @@ static struct {
     scan_state_t state;
     int64_t      tuned_ms, active_ms, hold_start;
     double       sum;           /* the readings of this look */
+    float        peak;          /* strongest reading of this look: fading stations caught */
     int          got;
     bool         tune_due;
     bool         one_shot;      /* one full pass, then stop (full-band survey) */
@@ -113,6 +114,7 @@ static void tune(int i, int64_t now) {
     s.cur      = i;
     s.tuned_ms = now;
     s.sum      = 0;
+    s.peak     = -INFINITY;
     s.got      = 0;
     s.tune_due = true;
     s.hit_live = false;
@@ -165,8 +167,9 @@ void scan_reading(int64_t now_ms, float db) {
     if (isnan(db) || s.cur < 0) return;
 
     if (s.state == SCAN_SEEKING) {
-        if (now_ms - s.tuned_ms < s.dwell_ms / 2) return;    /* still settling */
+        if (now_ms - s.tuned_ms < s.dwell_ms / 3) return;    /* still settling (shorter: catch fast fades) */
         s.sum += db;
+        if (db > s.peak) s.peak = db;
         s.got++;
     } else if (s.state == SCAN_HOLD || s.state == SCAN_PAUSED) {
         float thr = scan_threshold(s.cur);
@@ -210,17 +213,21 @@ int scan_tick(int64_t now_ms, time_t wall) {
     int i = s.cur;
 
     if (s.got) {
-        float level = (float)(s.sum / s.got);
-        float thr   = scan_threshold(i);
+        float avg  = (float)(s.sum / s.got);
+        float peak = isnan(s.peak) ? avg : s.peak;
+        float thr  = scan_threshold(i);
 
-        if (!isnan(thr) && level >= thr) {
+        /* Stop on the strongest reading of the look: a fading station only has to
+         * peak over the threshold once, not hold its average there. The quiet level
+         * still learns from the average so a single spike does not poison it. */
+        if (!isnan(thr) && peak >= thr) {
             s.state     = SCAN_HOLD;
             s.active_ms = now_ms;
-            hit_begin(i, wall, level, now_ms);
+            hit_begin(i, wall, peak, now_ms);
             return -1;
         }
-        if (isnan(s.quiet[i]) || level < s.quiet[i]) s.quiet[i] = level;
-        else s.quiet[i] = fminf(level, s.quiet[i] + QUIET_RISE_DB);
+        if (isnan(s.quiet[i]) || avg < s.quiet[i]) s.quiet[i] = avg;
+        else s.quiet[i] = fminf(avg, s.quiet[i] + QUIET_RISE_DB);
     }
     tune(next_from(i + 1), now_ms);
     if (s.tune_due) {
