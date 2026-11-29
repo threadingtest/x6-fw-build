@@ -90,13 +90,13 @@ static const char *source_name[SCAN_SRC_N] = {"Channels", "Airband", "HF Air", "
  * sensitive as the original 10 dB); +3 for weak stations, +10 for noisy bands.
  * Fixed S1/S2 added for catching weak broadcasts by an absolute level. */
 static const struct { const char *name; float db; float margin; } stops[] = {
-    {"Auto", NAN, 5.0f}, {"Auto+3", NAN, 3.0f}, {"Auto+10", NAN, 10.0f},
+    {"Auto", NAN, 5.0f}, {"Auto+3", NAN, 3.0f}, {"Auto+1", NAN, 1.0f}, {"Auto+10", NAN, 10.0f},
     {"S1", S1, 0}, {"S2", S2, 0}, {"S3", S3, 0}, {"S5", S5, 0}, {"S7", S7, 0}, {"S9", S9, 0},
 };
 /* Turbo is the HF All default: 70 ms per 5 kHz step plus the receiver settle time.
  * The original Fast/Normal/Slow choices are kept for the other scan sources. */
 static const struct { const char *name; int ms; } speeds[] = {
-    {"Turbo", 70}, {"Fast", 120}, {"Normal", 250}, {"Slow", 500},
+    {"Turbo", 100}, {"Fast", 150}, {"Normal", 250}, {"Slow", 500},
 };
 static const int hangs_s[] = {2, 5, 10};
 
