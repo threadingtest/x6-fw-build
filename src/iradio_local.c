@@ -1937,19 +1937,19 @@ bool iradio_local_get(int i, local_station_t *out){
     return true;
 }
 
-static int unique_field(int idx,char buf[][24],int cap,int max){
+static int unique_field(int idx,char *buf,int cap,int max){
     int n=0,total=iradio_local_count();
     for(int i=0;i<total;i++){
         local_station_t st; if(!iradio_local_get(i,&st)) continue;
         const char*v = idx==0?st.region:st.type;
         bool seen=false;
-        for(int k=0;k<n;k++) if(!strcmp(buf[k],v)){seen=true;break;}
-        if(!seen && n<max){snprintf(buf[n],cap,"%s",v);n++;}
+        for(int k=0;k<n;k++) if(!strcmp(buf + k*cap,v)){seen=true;break;}
+        if(!seen && n<max){snprintf(buf + n*cap,cap,"%s",v);n++;}
     }
     return n;
 }
-int iradio_local_regions(char buf[][24],int max){return unique_field(0,buf,24,max);}
-int iradio_local_types(char buf[][16],int max){return unique_field(1,buf,16,max);}
+int iradio_local_regions(char buf[][24],int max){return unique_field(0,&buf[0][0],24,max);}
+int iradio_local_types(char buf[][16],int max){return unique_field(1,&buf[0][0],16,max);}
 
 int iradio_local_filter(const char*region,const char*type,int*indices,int max){
     int n=0,total=iradio_local_count();
