@@ -80,6 +80,7 @@
 extern char **environ;
 
 typedef enum { L_FAV, L_COUNTRY, L_TOP, L_SEARCH, L_LOCAL } list_kind_t;
+static void show_list(list_kind_t k);   /* forward declaration: local_back() calls it before its definition */
 typedef enum { F_LIST, F_COUNTRIES } fetch_what_t;
 
 /* Built-in local stations: two-level browse (region/type) then the station list */
