@@ -32,6 +32,7 @@ static const struct {
     [APPID_WALKIE]      = {"walkie", "Walkie"},
     [APPID_BIRDIE]      = {"birdie", "Birdie Cal"},
     [APPID_IRADIO]      = {"iradio", "Web radio"},
+    [APPID_IRADIO_LOCAL] = {"localradio", "Local radio"},
     [APPID_ZELLO]       = {"zello", "Zello"},
     [APPID_SVX]         = {"svx", "SVXConnect"},
     [APPID_DMR]         = {"dmr", "DMR"},
