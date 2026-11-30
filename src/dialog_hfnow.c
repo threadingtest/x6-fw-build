@@ -18,6 +18,7 @@
 #include "button_bar.h"
 #include "cfg/cfg_api.h"
 #include "fonts/font_select.h"
+#include "gui_events.h"
 #include "key_input.h"
 #include "keyboard.h"
 #include "msg_box.h"
