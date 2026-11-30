@@ -68,6 +68,7 @@ static const struct {
     {"Birdie Cal", "Find birdies, antenna off", "birdie", OPEN_APP, ACTION_APP_BIRDIE, APPID_BIRDIE},
     {"Web radio", "Internet stations", "iradio", OPEN_APP, ACTION_APP_IRADIO, APPID_IRADIO},   /* not "Internet radio": cut in 1bit */
     {"Local radio", "1150 built-in stations", "iradio", OPEN_APP, ACTION_APP_IRADIO_LOCAL, APPID_IRADIO_LOCAL},
+    {"HF Now", "Shortwave on air now", "radio", OPEN_APP, ACTION_APP_HFNOW, APPID_HFNOW},
     {"Zello", "Internet voice", "zello", OPEN_APP, ACTION_APP_ZELLO, APPID_ZELLO},
     {"SVXConnect", "Reflector talkgroups", "svx", OPEN_APP, ACTION_APP_SVX, APPID_SVX},
     {"DMR", "Talkgroups, listen only", "dmr", OPEN_APP, ACTION_APP_DMR, APPID_DMR},
