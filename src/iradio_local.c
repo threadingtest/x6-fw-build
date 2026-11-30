@@ -1906,22 +1906,35 @@ static const char local_data[] =
     "\x2f\x36\x34\x6b\x2e\x6d\x70\x33"
 ;
 
-int iradio_local_count(void){
+/* One-time line index: local_data is immutable, so build a table of line starts
+ * once instead of re-walking the whole blob on every iradio_local_get(i).
+ * This turns get() from O(i) into O(1), which matters a lot for the 1150-station
+ * browse view (the old code was effectively O(n^2)). */
+#define IRADIO_LOCAL_MAX 1200
+static const char *g_lines[IRADIO_LOCAL_MAX];
+static int g_line_count = -1;   /* -1 = index not built yet */
+
+static void iradio_local_build_index(void){
+    if(g_line_count >= 0) return;
     int n=0; const char*p=local_data;
-    for(;*p;p++) if(*p=='\n') n++;
-    if(*local_data) n++; /* last line has no trailing LF */
-    return n;
+    while(*p && n < IRADIO_LOCAL_MAX){
+        g_lines[n++]=p;
+        const char*e=strchr(p,'\n');
+        if(!e) break;
+        p=e+1;
+    }
+    g_line_count=n;
+}
+
+int iradio_local_count(void){
+    iradio_local_build_index();
+    return g_line_count;
 }
 
 bool iradio_local_get(int i, local_station_t *out){
-    if(i<0) return false;
-    const char*p=local_data;
-    for(int k=0;k<i;k++){
-        while(*p && *p!='\n') p++;
-        if(!*p) return false;
-        p++;
-    }
-    if(!*p) return false;
+    iradio_local_build_index();
+    if(i<0 || i>=g_line_count) return false;
+    const char*p=g_lines[i];
     const char*e=strchr(p,'\n'); if(!e) e=p+strlen(p);
     char line[320]; size_t len=(size_t)(e-p);
     if(len>=sizeof(line)) len=sizeof(line)-1;
