@@ -95,6 +95,7 @@ typedef enum {
     ACTION_APP_SVX = 206,   /* SVXConnect (dialog_svx.c) */
     ACTION_APP_DMR = 207,   /* DMR (dialog_dmr.c); the CX8ANM edition's is 206, SVXConnect's here */
     ACTION_APP_IRADIO_LOCAL = 208, /* Local radio: 1150 built-in stations (dialog_iradio_local.c) */
+    ACTION_APP_HFNOW = 209, /* HF Now: shortwave broadcasts on air at current UTC (dialog_hfnow.c) */
 } press_action_t;
 
 typedef enum {
