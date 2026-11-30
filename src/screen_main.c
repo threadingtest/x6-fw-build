@@ -62,6 +62,7 @@
 #include "dialog_propagation.h"
 #include "dialog_scan.h"
 #include "dialog_iradio.h"
+#include "dialog_iradio_local.h"
 #include "dialog_aero.h"
 #include "dialog_cb.h"
 #include "ops_room.h"
@@ -672,6 +673,7 @@ static const char *app_name(press_action_t a) {
         case ACTION_APP_FREEDV:     return "RADE";
         case ACTION_APP_FIRST_START: return "First start";
         case ACTION_APP_IRADIO:     return "Internet radio";
+        case ACTION_APP_IRADIO_LOCAL: return "Local radio";
         case ACTION_APP_ZELLO:      return "Zello";
         case ACTION_APP_SVX:        return "SVXConnect";
         case ACTION_APP_DMR:        return "DMR";
@@ -787,6 +789,7 @@ void main_screen_start_app(press_action_t app_action) {
         {ACTION_APP_FREEDV, &dialog_freedv},
         {ACTION_APP_FIRST_START, &dialog_first_start},
         {ACTION_APP_IRADIO, &dialog_iradio},
+        {ACTION_APP_IRADIO_LOCAL, &dialog_iradio_local},
         {ACTION_APP_ZELLO, &dialog_zello},
         {ACTION_APP_SVX, &dialog_svx},
         {ACTION_APP_DMR, &dialog_dmr},
@@ -869,7 +872,8 @@ void main_screen_action(press_action_t action) {
         default:
             /* Voice mode and battery info were removed but may still be stored: nothing */
             if ((action >= ACTION_APP_RTTY && action <= ACTION_APP_CHANNELS) || action == ACTION_APP_PROPAGATION ||
-                action == ACTION_APP_SCAN || action == ACTION_APP_IRADIO || action == ACTION_APP_ZELLO ||
+                action == ACTION_APP_SCAN || action == ACTION_APP_IRADIO || action == ACTION_APP_IRADIO_LOCAL ||
+                action == ACTION_APP_ZELLO ||
                 action == ACTION_APP_FLIGHTS || action == ACTION_APP_AERO || action == ACTION_APP_CB ||
                 action == ACTION_APP_METEO || action == ACTION_APP_MAIL) {
                 main_screen_start_app(action);
