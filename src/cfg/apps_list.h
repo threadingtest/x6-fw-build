@@ -49,6 +49,7 @@ typedef enum {
     APPID_WALKIE,
     APPID_BIRDIE,
     APPID_IRADIO,
+    APPID_IRADIO_LOCAL,
     APPID_ZELLO,
     APPID_SVX,
     APPID_DMR,
