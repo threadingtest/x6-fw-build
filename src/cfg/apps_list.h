@@ -50,6 +50,7 @@ typedef enum {
     APPID_BIRDIE,
     APPID_IRADIO,
     APPID_IRADIO_LOCAL,
+    APPID_HFNOW,
     APPID_ZELLO,
     APPID_SVX,
     APPID_DMR,
