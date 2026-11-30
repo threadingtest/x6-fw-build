@@ -364,19 +364,6 @@ static bool is_playing(const char *url) {
 
 /* ---------- built-in data ---------- */
 
-static int local_count(const char *region, const char *type) {
-    int total = iradio_local_count();
-    int n = 0;
-    for (int i = 0; i < total && n < MAX_ST; i++) {
-        local_station_t st;
-        if (!iradio_local_get(i, &st)) continue;
-        if (region[0] && strcmp(region, st.region)) continue;
-        if (type[0] && strcmp(type, st.type)) continue;
-        n++;
-    }
-    return n;
-}
-
 static int local_filter_fill(const char *region, const char *type, iradio_station_t *out, int max) {
     int total = iradio_local_count();
     int n = 0;
@@ -396,27 +383,28 @@ static int local_filter_fill(const char *region, const char *type, iradio_statio
     return n;
 }
 
-/* Unique values of region or type into countries[]; name[] holds the full UTF-8 value */
+/* Unique values of region or type into countries[]; name[] holds the full UTF-8 value.
+ * Counts are accumulated in the same single pass as the unique values (the old code
+ * called local_count() once per region/type, re-scanning all 1150 rows each time). */
 static int local_fill_pick(bool regions) {
     int n = 0;
     int total = iradio_local_count();
     for (int i = 0; i < total; i++) {
         local_station_t st;
         if (!iradio_local_get(i, &st)) continue;
-        const char *v = regions ? st.region : st.type;
         if (!regions && local_region[0] && strcmp(local_region, st.region)) continue;
+        const char *v = regions ? st.region : st.type;
         int k;
         for (k = 0; k < n; k++) if (!strcmp(countries[k].name, v)) break;
-        if (k < n) continue;
-        if (n >= MAX_CC) break;
-        snprintf(countries[n].name, sizeof(countries[n].name), "%s", v);
-        countries[n].cc[0] = 0;
-        countries[n].stations = 0;
-        n++;
-    }
-    for (int k = 0; k < n; k++) {
-        countries[k].stations = regions ? local_count(countries[k].name, "")
-                                        : local_count(local_region, countries[k].name);
+        if (k >= n) {
+            if (n >= MAX_CC) break;
+            snprintf(countries[n].name, sizeof(countries[n].name), "%s", v);
+            countries[n].cc[0] = 0;
+            countries[n].stations = 0;
+            n++;
+            k = n - 1;
+        }
+        countries[k].stations++;
     }
     return n;
 }
