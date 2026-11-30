@@ -38,4 +38,9 @@ size_t broadcast_db_find_matches(int32_t freq_hz, int tolerance_hz, broadcast_ma
  * air at the current UTC time, sorted ascending. Up to max entries. */
 size_t broadcast_db_on_air_freqs(int32_t *freqs, size_t max);
 
+/* Full details of every HF broadcast schedule on air at the current UTC time (3-30 MHz,
+ * 5 kHz grid): station, language, target area, ITU transmitter country, remarks. Sorted by
+ * frequency ascending, then station. Up to max entries. Used by the "HF Now" APP list. */
+size_t broadcast_db_on_air_details(broadcast_match_t *out, size_t max);
+
 #endif /* X6100_BROADCAST_DB_H */
