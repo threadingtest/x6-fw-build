@@ -351,6 +351,38 @@ static int cmp_hz(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/* Details sort: frequency first, then station name (both ascending). */
+static int cmp_detail(const void *a, const void *b) {
+    const broadcast_match_t *x = a, *y = b;
+
+    if (x->freq_khz < y->freq_khz) return -1;
+    if (x->freq_khz > y->freq_khz) return 1;
+    return strcmp(x->station, y->station);
+}
+
+size_t broadcast_db_on_air_details(broadcast_match_t *out, size_t max) {
+    time_t      now = time(NULL);
+    struct tm   utc;
+    size_t      n = 0;
+
+    if (!list || !out || !max || !gmtime_r(&now, &utc)) return 0;
+
+    for (size_t i = 0; i < list_len && n < max; i++) {
+        double  khz = list[i].m.freq_khz;
+        int32_t hz;
+
+        if (!isfinite(khz) || khz < 3000.0 || khz > 30000.0) continue;
+        hz = (int32_t)llround(khz * 1000.0);
+        if (hz % 5000 != 0) continue;       /* only exact 5 kHz-grid broadcasts */
+        if (!on_air(&list[i], &utc)) continue;
+        out[n++] = list[i].m;
+    }
+    if (!n) return 0;
+
+    qsort(out, n, sizeof(*out), cmp_detail);
+    return n;
+}
+
 size_t broadcast_db_on_air_freqs(int32_t *freqs, size_t max) {
     time_t      now = time(NULL);
     struct tm   utc;
