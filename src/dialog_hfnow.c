@@ -53,11 +53,11 @@
 #define MIN_GAP     58
 #define MAX_MARKS   48
 
-/* One screen = 1 MHz. FLoats avoided by using integer Hz everywhere. */
-#define VIEW_SPAN   1000000L          /* 1 MHz window */
+/* One screen = 300 kHz. Integers (Hz) used everywhere to avoid float drift. */
+#define VIEW_SPAN   300000L           /* 300 kHz window */
 #define F_MIN_HZ    3000000L          /* 3 MHz */
 #define F_MAX_HZ   30000000L          /* 30 MHz */
-#define TICKS       10                /* 0.1 MHz grid -> 11 labels */
+#define TICKS       6                 /* 50 kHz per grid -> 7 positions, labels every 100 kHz */
 
 /* EiBi uses short codes in the Lng, Target and ITU columns. Show them in Chinese; anything
  * not in these tables is shown exactly as the schedule has it. */
@@ -133,7 +133,7 @@ static int32_t     view_lo;             /* current 1 MHz window lower edge, Hz *
 
 static lv_obj_t   *body, *plot, *head_lbl, *info_lbl;
 static lv_obj_t   *axis, *cursor;
-static lv_obj_t   *tick_lbl[TICKS + 1], *tick_grid[TICKS + 1];
+static lv_obj_t   *tick_lbl[TICKS + 1], *tick_grid[TICKS + 1], *tick_major[TICKS + 1];
 static lv_obj_t   *dots[MAX_MARKS], *halos[MAX_MARKS], *names[MAX_MARKS];
 static int         mark_row[MAX_MARKS];
 static int         marks_n;
@@ -146,6 +146,7 @@ static void destruct_cb(void);
 static void key_cb(lv_event_t *e);
 static void show(void);
 static void relayout(void);
+static void tune_current(bool announce);
 
 static void refresh_cb(button_data_t *b);
 static void tune_cb(button_data_t *b);
@@ -283,7 +284,7 @@ static void update_header(void) {
 static void update_info(void) {
     if (!info_lbl) return;
     if (!rows_n || sel < 0 || sel >= rows_n) {
-        lv_label_set_text(info_lbl, "此 1 MHz 频段此刻没有在播的短波频率 - 转动旋钮翻页");
+        lv_label_set_text(info_lbl, "此 300 kHz 频段此刻没有在播频率 - 转动旋钮翻页");
         return;
     }
     hf_row_t *r = &rows[sel];
@@ -296,7 +297,7 @@ static void update_info(void) {
     lv_label_set_text(info_lbl, line);
 }
 
-/* Horizontal position of a frequency on the current 1 MHz axis. */
+/* Horizontal position of a frequency on the current 300 kHz axis. */
 static lv_coord_t freq_x(int32_t hz) {
     long off = hz - view_lo;
     if (off < 0) off = 0;
@@ -340,7 +341,7 @@ static void put_mark(int row, int lane, bool label) {
     }
 }
 
-/* Rebuild the staggered dot layout for the current 1 MHz window only. */
+/* Rebuild the staggered dot layout for the current 300 kHz window only. */
 static void relayout(void) {
     int last[LANES];
     for (int l = 0; l < LANES; l++) last[l] = -1000;
@@ -403,15 +404,20 @@ static void relayout(void) {
 
 static void update_axes(void) {
     for (int i = 0; i <= TICKS; i++) {
+        bool major = (i % 2 == 0);              /* every other grid = 100 kHz */
         lv_coord_t x = X_LEFT + (lv_coord_t)llroundf((float)i * (X_RIGHT - X_LEFT) / TICKS);
         int32_t hz = view_lo + i * (VIEW_SPAN / TICKS);
-        char label[16];
-        snprintf(label, sizeof(label), "%u.%u", (unsigned)(hz / 1000000),
-                 (unsigned)((hz / 100000) % 10));
-        lv_label_set_text(tick_lbl[i], label);
-        lv_obj_set_pos(tick_lbl[i], x - 10, AXIS_Y + 7);
-        if (tick_grid[i]) {
-            lv_obj_set_pos(tick_grid[i], x, 4);
+        if (tick_grid[i]) lv_obj_set_pos(tick_grid[i], x, 4);
+        if (tick_major[i]) {
+            lv_obj_set_pos(tick_major[i], x - 1, AXIS_Y - 5);
+        }
+        if (major && tick_lbl[i]) {
+            char label[16];
+            snprintf(label, sizeof(label), "%u.%03u", (unsigned)(hz / 1000000),
+                     (unsigned)(hz % 1000000 / 1000));
+            lv_label_set_text(tick_lbl[i], label);
+            lv_coord_t w = lv_txt_get_width(label, strlen(label), &sony_14, 0, LV_TEXT_FLAG_NONE);
+            lv_obj_set_pos(tick_lbl[i], x - w / 2, AXIS_Y + 8);
         }
     }
 }
@@ -425,7 +431,7 @@ static void show(void) {
 }
 
 /* Move the selection. Inside a window we step dot by dot; at the edges we page to the
- * adjacent 1 MHz window and select the first (or last) station there. */
+ * adjacent 300 kHz window and select the first (or last) station there. */
 static void move_sel(int d) {
     if (!rows_n) return;
     int found = -1;
@@ -455,6 +461,8 @@ static void move_sel(int d) {
     update_info();
     show();
 
+    /* Selecting a station tunes it immediately - no extra Enter press needed. */
+    tune_current(false);
     if (sel >= 0) {
         char f[32], text[96];
         freq_text(rows[sel].freq, f, sizeof(f));
@@ -463,21 +471,30 @@ static void move_sel(int d) {
     }
 }
 
-static void tune_freq(void) {
+/* Tune the currently selected frequency into AM. announce=false is used when the knob
+ * changed the selection (the station-name voice above already speaks the frequency); in that
+ * case a transmit state is skipped silently so we don't nag on every step. */
+static void tune_current(bool announce) {
     if (!rows_n || sel < 0 || sel >= rows_n) return;
     if (radio_get_state() != RADIO_RX) {
-        msg_update_text_fmt("%s", "HF Now: 发射时不能调谐");
+        if (announce) msg_update_text_fmt("%s", "HF Now: 发射时不能调谐");
         return;
     }
     int32_t freq = rows[sel].freq;
     band_keep_tune(freq);
     cparam_i_set(cfg_fg_freq, freq);
     if (cparam_i_get(cfg_cur_mode) != radio_mode_am) cparam_i_set(cfg_cur_mode, radio_mode_am);
-    char f[32], text[64];
-    freq_text(freq, f, sizeof(f));
-    snprintf(text, sizeof(text), "已调谐 %s", f);
-    voice_say_clean(text, true);
-    lv_label_set_text(frame.status, text);
+    if (announce) {
+        char f[32], text[64];
+        freq_text(freq, f, sizeof(f));
+        snprintf(text, sizeof(text), "已调谐 %s", f);
+        voice_say_clean(text, true);
+        lv_label_set_text(frame.status, text);
+    }
+}
+
+static void tune_freq(void) {
+    tune_current(true);
 }
 
 static void tick_cb(lv_timer_t *t) {
@@ -547,29 +564,42 @@ static lv_obj_t *grid_line(lv_obj_t *parent, lv_coord_t x, lv_color_t color, lv_
 }
 
 static void build_axes(void) {
+    /* axis baseline: a slightly brighter, thicker rule */
     axis = lv_obj_create(plot);
     lv_obj_remove_style_all(axis);
-    lv_obj_set_size(axis, X_RIGHT - X_LEFT + 2, 2);
+    lv_obj_set_size(axis, X_RIGHT - X_LEFT + 2, 3);
     lv_obj_set_pos(axis, X_LEFT - 1, AXIS_Y);
     lv_obj_clear_flag(axis, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(axis, TC(text_dim), 0);
-    lv_obj_set_style_bg_opa(axis, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(axis, LV_OPA_80, 0);
 
     for (int i = 0; i <= TICKS; i++) {
-        tick_grid[i] = grid_line(plot, X_LEFT, TC(text_dim), LV_OPA_20, 1, 4, AXIS_Y - 4);
-        lv_obj_t *t = lv_label_create(plot);
-        lv_obj_set_style_text_font(t, &sony_14, 0);
-        lv_obj_set_style_text_color(t, TC(text_dim), 0);
-        tick_lbl[i] = t;
+        bool major = (i % 2 == 0);
+        tick_lbl[i] = NULL;
+        tick_grid[i] = NULL;
+        tick_major[i] = NULL;
+        if (major) {
+            /* faint full-height grid line + bright block on the axis + label */
+            tick_grid[i] = grid_line(plot, X_LEFT, TC(text_dim), LV_OPA_20, 1, 4, AXIS_Y - 4);
+            tick_major[i] = grid_line(plot, X_LEFT, TC(text_dim), LV_OPA_COVER, 2, AXIS_Y - 5, 10);
+            lv_obj_t *t = lv_label_create(plot);
+            lv_obj_set_style_text_font(t, &sony_14, 0);
+            lv_obj_set_style_text_color(t, TC(text_head), 0);
+            tick_lbl[i] = t;
+        } else {
+            /* minor (50 kHz): short dim tick on the axis only */
+            tick_major[i] = grid_line(plot, X_LEFT, TC(text_dim), LV_OPA_40, 1, AXIS_Y - 2, 5);
+        }
     }
 
     lv_obj_t *unit = lv_label_create(plot);
     lv_label_set_text(unit, "MHz");
     lv_obj_set_style_text_font(unit, &sony_14, 0);
     lv_obj_set_style_text_color(unit, TC(text_dim), 0);
-    lv_obj_set_pos(unit, X_RIGHT - 26, AXIS_Y + 7);
+    lv_obj_set_pos(unit, X_RIGHT - 26, AXIS_Y + 8);
 
-    cursor = grid_line(plot, X_LEFT, TC(sel_border), LV_OPA_70, 3, 4, AXIS_Y - 4);
+    /* highlighted cursor showing the selected frequency */
+    cursor = grid_line(plot, X_LEFT, TC(sel_border), LV_OPA_80, 3, 4, AXIS_Y - 4);
     lv_obj_add_flag(cursor, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -657,7 +687,7 @@ static void construct_cb(lv_obj_t *parent) {
     if (rows_n) { set_view_for(rows[0].freq); sel = 0; }
     else { view_lo = F_MIN_HZ; sel = -1; }
     built_min = time(NULL) / 60;
-    lv_label_set_text(frame.status, "旋钮选台，到边缘翻页，确认键调谐播放");
+    lv_label_set_text(frame.status, "旋钮选台即播放，到边缘翻页，确认键重听");
     show();
     timer = lv_timer_create(tick_cb, 1000, NULL);
 }
@@ -669,6 +699,6 @@ static void destruct_cb(void) {
     }
     band_keep_end();
     body = plot = head_lbl = info_lbl = axis = cursor = NULL;
-    for (int i = 0; i <= TICKS; i++) tick_lbl[i] = tick_grid[i] = NULL;
+    for (int i = 0; i <= TICKS; i++) tick_lbl[i] = tick_grid[i] = tick_major[i] = NULL;
     for (int k = 0; k < MAX_MARKS; k++) halos[k] = dots[k] = names[k] = NULL;
 }
