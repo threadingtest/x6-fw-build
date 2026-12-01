@@ -3,9 +3,8 @@
  *
  * OpenX6X00 - HF Now (APP > HF Now). Shows the shortwave broadcasts that are on air at the
  * current UTC time, read from the firmware's EiBi schedule (broadcast_db.c), on a graphical
- * frequency axis: 3-30 MHz runs left to right, each on-air frequency is a dot staggered over
- * several rows so the station names do not collide. Turn the knob to move from dot to dot; the
- * selected dot and its name are highlighted. Enter tunes the frequency in AM and listens.
+ * frequency axis. Only one 1 MHz window is shown at a time; the knob steps through the dots in
+ * the window and automatically pages forward/back to the next 1 MHz band at the edges.
  *
  * Copyright (c) 2026
  */
@@ -51,10 +50,14 @@
 #define X_RIGHT     (PLOT_W - 12)
 #define AXIS_Y      (PLOT_H - 24)
 #define LANES       6
-#define MIN_GAP     76
+#define MIN_GAP     58
 #define MAX_MARKS   48
-#define F_MIN       3.0f
-#define F_MAX       30.0f
+
+/* One screen = 1 MHz. FLoats avoided by using integer Hz everywhere. */
+#define VIEW_SPAN   1000000L          /* 1 MHz window */
+#define F_MIN_HZ    3000000L          /* 3 MHz */
+#define F_MAX_HZ   30000000L          /* 30 MHz */
+#define TICKS       10                /* 0.1 MHz grid -> 11 labels */
 
 /* EiBi uses short codes in the Lng, Target and ITU columns. Show them in Chinese; anything
  * not in these tables is shown exactly as the schedule has it. */
@@ -125,10 +128,12 @@ typedef struct {
 
 static hf_row_t   *rows;
 static int         rows_n;
-static int         sel;
+static int         sel;                 /* selected row index, -1 = empty window */
+static int32_t     view_lo;             /* current 1 MHz window lower edge, Hz */
 
 static lv_obj_t   *body, *plot, *head_lbl, *info_lbl;
 static lv_obj_t   *axis, *cursor;
+static lv_obj_t   *tick_lbl[TICKS + 1], *tick_grid[TICKS + 1];
 static lv_obj_t   *dots[MAX_MARKS], *halos[MAX_MARKS], *names[MAX_MARKS];
 static int         mark_row[MAX_MARKS];
 static int         marks_n;
@@ -235,7 +240,6 @@ static void build_list(void) {
         zh_field(buf, sizeof(buf), m->itu, ITU_ZH, NZ(ITU_ZH));
         join_unique(r->tx, sizeof(r->tx), buf);
     }
-    if (sel >= rows_n) sel = rows_n ? 0 : 0;
 }
 
 static void freq_text(int32_t hz, char *buf, size_t cap) {
@@ -245,21 +249,41 @@ static void freq_text(int32_t hz, char *buf, size_t cap) {
         snprintf(buf, cap, "%.3f MHz", hz / 1000000.0);
 }
 
+/* Is a frequency inside the current 1 MHz view? */
+static bool in_view(int32_t hz) {
+    return hz >= view_lo && hz < view_lo + VIEW_SPAN;
+}
+
+static void set_view_for(int32_t hz) {
+    if (hz < F_MIN_HZ) hz = F_MIN_HZ;
+    if (hz >= F_MAX_HZ) hz = F_MAX_HZ - 1;
+    view_lo = (hz / VIEW_SPAN) * VIEW_SPAN;
+    if (view_lo < F_MIN_HZ) view_lo = F_MIN_HZ;
+    if (view_lo > F_MAX_HZ - VIEW_SPAN) view_lo = F_MAX_HZ - VIEW_SPAN;
+}
+
+static int count_in_view(void) {
+    int c = 0;
+    for (int i = 0; i < rows_n; i++) if (in_view(rows[i].freq)) c++;
+    return c;
+}
+
 static void update_header(void) {
     char t[32];
     time_t now = time(NULL);
     struct tm utc;
     gmtime_r(&now, &utc);
-    strftime(t, sizeof(t), "%Y-%m-%d %H:%M", &utc);
+    strftime(t, sizeof(t), "%H:%M", &utc);
     char line[160];
-    snprintf(line, sizeof(line), "HF Now - %s UTC - %d 个在播频率", t, rows_n);
+    snprintf(line, sizeof(line), "HF Now  %.3f-%.3f MHz  %s UTC  本屏 %d 台",
+             view_lo / 1000000.0, (view_lo + VIEW_SPAN) / 1000000.0, t, count_in_view());
     lv_label_set_text(head_lbl, line);
 }
 
 static void update_info(void) {
     if (!info_lbl) return;
     if (!rows_n || sel < 0 || sel >= rows_n) {
-        lv_label_set_text(info_lbl, "此时刻没有在播的短波频率");
+        lv_label_set_text(info_lbl, "此 1 MHz 频段此刻没有在播的短波频率 - 转动旋钮翻页");
         return;
     }
     hf_row_t *r = &rows[sel];
@@ -272,15 +296,15 @@ static void update_info(void) {
     lv_label_set_text(info_lbl, line);
 }
 
-/* Horizontal position of a frequency on the 3-30 MHz axis. */
+/* Horizontal position of a frequency on the current 1 MHz axis. */
 static lv_coord_t freq_x(int32_t hz) {
-    float mhz = hz / 1000000.0f;
-    if (mhz < F_MIN) mhz = F_MIN;
-    if (mhz > F_MAX) mhz = F_MAX;
-    return X_LEFT + (lv_coord_t)llroundf((mhz - F_MIN) * (X_RIGHT - X_LEFT) / (F_MAX - F_MIN));
+    long off = hz - view_lo;
+    if (off < 0) off = 0;
+    if (off > VIEW_SPAN) off = VIEW_SPAN;
+    return X_LEFT + (lv_coord_t)llroundf((float)off * (X_RIGHT - X_LEFT) / (float)VIEW_SPAN);
 }
 
-/* Place a mark in a free lane; keep the selected one near the middle by default. */
+/* Place a mark in a free lane; keep label from running off the plot. */
 static void put_mark(int row, int lane, bool label) {
     if (marks_n >= MAX_MARKS) return;
     int k = marks_n++;
@@ -316,9 +340,7 @@ static void put_mark(int row, int lane, bool label) {
     }
 }
 
-/* Rebuild the staggered dot layout. Start at the selection so it is always drawn, then walk
- * outwards through the frequencies; a lane is reused only when it is far enough from its last
- * dot, which keeps the names from overlapping. */
+/* Rebuild the staggered dot layout for the current 1 MHz window only. */
 static void relayout(void) {
     int last[LANES];
     for (int l = 0; l < LANES; l++) last[l] = -1000;
@@ -328,37 +350,39 @@ static void relayout(void) {
         lv_obj_add_flag(dots[k], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(names[k], LV_OBJ_FLAG_HIDDEN);
     }
-    if (!rows_n) {
+    if (!rows_n || sel < 0 || sel >= rows_n) {
         if (cursor) lv_obj_add_flag(cursor, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    if (sel < 0 || sel >= rows_n) sel = 0;
 
     put_mark(sel, LANES / 2, true);
     last[LANES / 2] = freq_x(rows[sel].freq);
 
-    for (int step = 1; step < rows_n && marks_n < MAX_MARKS; step++) {
-        int i = sel + step;
-        if (i >= rows_n) i -= rows_n;
-        lv_coord_t x = freq_x(rows[i].freq);
-        int lane = -1;
-        /* Prefer the lanes above and below the selected one, then the rest. */
-        for (int d = 1; d <= LANES && lane < 0; d++) {
-            for (int s = -1; s <= 1 && lane < 0; s += 2) {
-                int l = (LANES / 2 + s * d + LANES * 2) % LANES;
-                if (abs((int)x - last[l]) >= MIN_GAP) lane = l;
+    /* Walk forward then backward within this window, no wrap-around. */
+    for (int pass = 0; pass < 2; pass++) {
+        int d = pass == 0 ? 1 : -1;
+        for (int step = 1; step < rows_n && marks_n < MAX_MARKS; step++) {
+            int i = sel + d * step;
+            if (i < 0 || i >= rows_n) break;
+            if (!in_view(rows[i].freq)) break;
+            lv_coord_t x = freq_x(rows[i].freq);
+            int lane = -1;
+            for (int dd = 1; dd <= LANES && lane < 0; dd++) {
+                for (int s = -1; s <= 1 && lane < 0; s += 2) {
+                    int l = (LANES / 2 + s * dd + LANES * 2) % LANES;
+                    if (abs((int)x - last[l]) >= MIN_GAP) lane = l;
+                }
             }
+            if (lane < 0) continue;
+            put_mark(i, lane, true);
+            last[lane] = x;
         }
-        if (lane < 0) continue;
-        put_mark(i, lane, true);
-        last[lane] = x;
     }
 
     if (cursor) {
         lv_obj_clear_flag(cursor, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_pos(cursor, freq_x(rows[sel].freq), 4);
     }
-    /* The selected mark is always the last one created; give it the highlight style. */
     for (int k = 0; k < marks_n; k++) {
         bool on = mark_row[k] == sel;
         lv_obj_set_style_bg_color(dots[k], on ? TC(sel_border) : TC(accent), 0);
@@ -368,7 +392,6 @@ static void relayout(void) {
         lv_obj_set_style_text_color(names[k], on ? TC(sel_text) : TC(text_dim), 0);
         lv_obj_set_style_bg_opa(names[k], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         if (on) {
-            /* Draw the selected dot and its name on top of the other marks. */
             lv_obj_move_foreground(halos[k]);
             lv_obj_move_foreground(dots[k]);
             lv_obj_move_foreground(names[k]);
@@ -378,22 +401,66 @@ static void relayout(void) {
     }
 }
 
+static void update_axes(void) {
+    for (int i = 0; i <= TICKS; i++) {
+        lv_coord_t x = X_LEFT + (lv_coord_t)llroundf((float)i * (X_RIGHT - X_LEFT) / TICKS);
+        int32_t hz = view_lo + i * (VIEW_SPAN / TICKS);
+        char label[16];
+        snprintf(label, sizeof(label), "%u.%u", (unsigned)(hz / 1000000),
+                 (unsigned)((hz / 100000) % 10));
+        lv_label_set_text(tick_lbl[i], label);
+        lv_obj_set_pos(tick_lbl[i], x - 10, AXIS_Y + 7);
+        if (tick_grid[i]) {
+            lv_obj_set_pos(tick_grid[i], x, 4);
+        }
+    }
+}
+
 static void show(void) {
     if (!dialog.run || !plot) return;
     update_header();
     update_info();
+    update_axes();
     relayout();
 }
 
+/* Move the selection. Inside a window we step dot by dot; at the edges we page to the
+ * adjacent 1 MHz window and select the first (or last) station there. */
 static void move_sel(int d) {
     if (!rows_n) return;
-    sel = (sel + d + rows_n) % rows_n;
+    int found = -1;
+
+    if (sel >= 0 && sel < rows_n && in_view(rows[sel].freq)) {
+        for (int i = sel + d; i >= 0 && i < rows_n; i += d) {
+            if (in_view(rows[i].freq)) { found = i; break; }
+        }
+    }
+
+    if (found < 0) {
+        int32_t new_lo = view_lo + d * VIEW_SPAN;
+        if (new_lo >= F_MIN_HZ && new_lo <= F_MAX_HZ - VIEW_SPAN) {
+            view_lo = new_lo;
+            if (d > 0) {
+                for (int i = 0; i < rows_n; i++) if (in_view(rows[i].freq)) { found = i; break; }
+            } else {
+                for (int i = rows_n - 1; i >= 0; i--) if (in_view(rows[i].freq)) { found = i; break; }
+            }
+            sel = found;                 /* -1 = this window has no stations */
+        }
+    } else {
+        sel = found;
+    }
+
+    update_header();
     update_info();
-    relayout();
-    char f[32], text[96];
-    freq_text(rows[sel].freq, f, sizeof(f));
-    snprintf(text, sizeof(text), "%s, %s, %d of %d", f, rows[sel].station, sel + 1, rows_n);
-    voice_say_clean(text, true);
+    show();
+
+    if (sel >= 0) {
+        char f[32], text[96];
+        freq_text(rows[sel].freq, f, sizeof(f));
+        snprintf(text, sizeof(text), "%s, %s, %d of %d", f, rows[sel].station, sel + 1, rows_n);
+        voice_say_clean(text, true);
+    }
 }
 
 static void tune_freq(void) {
@@ -419,8 +486,11 @@ static void tick_cb(lv_timer_t *t) {
     time_t now = time(NULL) / 60;
     if (now != built_min) {
         int old = sel;
+        int32_t keep_lo = view_lo;
         build_list();
-        if (old < rows_n) sel = old;
+        if (old >= 0 && old < rows_n && in_view(rows[old].freq)) sel = old;
+        else if (rows_n) { view_lo = keep_lo; sel = -1; for (int i=0;i<rows_n;i++) if (in_view(rows[i].freq)) { sel=i; break; } }
+        else sel = -1;
         built_min = now;
         show();
     }
@@ -453,8 +523,11 @@ static void tune_cb(button_data_t *b) {
 static void refresh_cb(button_data_t *b) {
     (void)b;
     int old = sel;
+    int32_t keep_lo = view_lo;
     build_list();
-    if (old < rows_n) sel = old;
+    if (old >= 0 && old < rows_n && in_view(rows[old].freq)) sel = old;
+    else if (rows_n) { view_lo = keep_lo; sel = -1; for (int i=0;i<rows_n;i++) if (in_view(rows[i].freq)) { sel=i; break; } }
+    else sel = -1;
     built_min = time(NULL) / 60;
     lv_label_set_text(frame.status, "已按当前 UTC 刷新频率表");
     show();
@@ -474,9 +547,6 @@ static lv_obj_t *grid_line(lv_obj_t *parent, lv_coord_t x, lv_color_t color, lv_
 }
 
 static void build_axes(void) {
-    static const int ticks[] = {3, 5, 10, 15, 20, 25, 30};
-    char label[16];
-
     axis = lv_obj_create(plot);
     lv_obj_remove_style_all(axis);
     lv_obj_set_size(axis, X_RIGHT - X_LEFT + 2, 2);
@@ -485,17 +555,12 @@ static void build_axes(void) {
     lv_obj_set_style_bg_color(axis, TC(text_dim), 0);
     lv_obj_set_style_bg_opa(axis, LV_OPA_60, 0);
 
-    for (unsigned i = 0; i < NZ(ticks); i++) {
-        lv_coord_t x = X_LEFT + (lv_coord_t)llroundf((ticks[i] - F_MIN) * (X_RIGHT - X_LEFT) / (F_MAX - F_MIN));
-        grid_line(plot, x, TC(text_dim), LV_OPA_20, 1, 4, AXIS_Y - 4);
-        grid_line(plot, x, TC(text_dim), LV_OPA_60, 2, AXIS_Y - 4, 8);
-
+    for (int i = 0; i <= TICKS; i++) {
+        tick_grid[i] = grid_line(plot, X_LEFT, TC(text_dim), LV_OPA_20, 1, 4, AXIS_Y - 4);
         lv_obj_t *t = lv_label_create(plot);
-        snprintf(label, sizeof(label), "%d", ticks[i]);
-        lv_label_set_text(t, label);
         lv_obj_set_style_text_font(t, &sony_14, 0);
         lv_obj_set_style_text_color(t, TC(text_dim), 0);
-        lv_obj_set_pos(t, x - 8, AXIS_Y + 7);
+        tick_lbl[i] = t;
     }
 
     lv_obj_t *unit = lv_label_create(plot);
@@ -589,8 +654,10 @@ static void construct_cb(lv_obj_t *parent) {
     band_keep_begin();
     sel = 0;
     build_list();
+    if (rows_n) { set_view_for(rows[0].freq); sel = 0; }
+    else { view_lo = F_MIN_HZ; sel = -1; }
     built_min = time(NULL) / 60;
-    lv_label_set_text(frame.status, "旋钮选择频率，确认键调谐播放");
+    lv_label_set_text(frame.status, "旋钮选台，到边缘翻页，确认键调谐播放");
     show();
     timer = lv_timer_create(tick_cb, 1000, NULL);
 }
@@ -602,5 +669,6 @@ static void destruct_cb(void) {
     }
     band_keep_end();
     body = plot = head_lbl = info_lbl = axis = cursor = NULL;
+    for (int i = 0; i <= TICKS; i++) tick_lbl[i] = tick_grid[i] = NULL;
     for (int k = 0; k < MAX_MARKS; k++) halos[k] = dots[k] = names[k] = NULL;
 }
