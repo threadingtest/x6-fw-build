@@ -149,7 +149,7 @@ params_t params = {
 
     .theme                  = { .x = THEME_SIMPLE, .name="theme"},
     .theme_name             = { .x = "RF.Guru", .max_len = 31, .name = "theme_name" },
-    .language               = { .x = "", .max_len = 15, .name = "language" },
+    .language               = { .x = "zh_CN", .max_len = 15, .name = "language" },
     .font                  = { .x = 2, .name="font"},     /* FONT_DEJAVU */
 };
 
