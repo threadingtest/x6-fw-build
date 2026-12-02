@@ -169,6 +169,7 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
 
 <div class="pn-bar">
   <button type="button" id="snd" aria-pressed="false">Sound</button>
+  <button type="button" id="sndonly" aria-pressed="false" title="Sound only: stop the spectrum stream to save WiFi bandwidth and CPU. Audio is unaffected. 仅声音：关闭频谱推流以节省带宽和 CPU，声音不受影响">仅声音</button>
   <button type="button" id="mic" aria-pressed="false" title="The browser's microphone transmits while PTT is held">Mic</button>
   <button type="button" id="gps" aria-pressed="false" title="The phone's position to the radio, for Field Ops when no GPS is plugged in">GPS</button>
   <button type="button" id="theme" title="Dark or light (for the sun)">Light</button>
@@ -195,6 +196,7 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
     <div class="pn-pan" id="pan">
       <canvas id="cv"></canvas>
       <div class="msg" id="msg">Connecting...</div>
+      <div class="msg" id="sndonlymsg" hidden>Sound only &mdash; spectrum off to save bandwidth.<br>Press <b>仅声音</b> again to bring the spectrum back.</div>
     </div>
     <div class="pn-ctl">
       <div class="row r7">
@@ -326,6 +328,19 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
   try { pref = JSON.parse(localStorage.getItem("x6100panel") || "{}"); } catch (e) {}
   function savePref() { try { localStorage.setItem("x6100panel", JSON.stringify(pref)); } catch (e) {} }
 
+  /* Sound only: stop the spectrum feed at the source (panel 0) to save WiFi bandwidth and radio CPU.
+   * Audio rides a separate TCI link and keeps playing. The setting survives a reload in localStorage. */
+  let soundOnly = pref.soundOnly === true;
+  function setSoundOnly(on) {
+    soundOnly = on;
+    pref.soundOnly = on; savePref();
+    $("#sndonly").attr("aria-pressed", String(on));
+    $("#sndonlymsg").prop("hidden", !on);
+    if (on) $msg.prop("hidden", true);
+    if (link && link.up) send("panel " + (on ? 0 : 1));
+    status(on ? "仅声音：频谱已关闭，声音保持" : "频谱已恢复");
+  }
+
   /* The status line: news ("QSO logged"), or how things are ("Take control first", "On the air"). A text of the
    * second kind comes with holds(), true while it is so, and goes once it is not: statusCheck() at a change of
    * access or control, and every second (#58: "Take control first" stayed up after control had come back) */
@@ -401,6 +416,8 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
   $("#theme").text(pref.theme === "light" ? "Dark" : "Light");
   if (pref.app) document.body.classList.add("app");
   $("#appmode").attr("aria-pressed", String(!!pref.app)).on("click", function() { pref.app = !pref.app; savePref(); document.body.classList.toggle("app", pref.app); $(this).attr("aria-pressed", String(pref.app)); setTimeout(resize, 50); });
+  $("#sndonly").attr("aria-pressed", String(soundOnly)).on("click", function() { setSoundOnly(!soundOnly); });
+  $("#sndonlymsg").prop("hidden", !soundOnly);
   $("#full").on("click", function() { if (document.fullscreenElement) document.exitFullscreen(); else if (pn.requestFullscreen) pn.requestFullscreen(); });
 
   /* ---- The state ---- */
@@ -1122,7 +1139,7 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
     },
     ping: "ping",
     /* the key first: over Funnel anything before it closes the connection */
-    onOpen: function() { greeted = false; radio.classList.remove("stale"); lastFrame = Date.now(); ses.onOpen(); send("screen " + (screenOn ? 1 : 0)); send("panel 1"); status("Connected"); view(); },
+    onOpen: function() { greeted = false; radio.classList.remove("stale"); lastFrame = Date.now(); ses.onOpen(); send("screen " + (screenOn ? 1 : 0)); send("panel " + (soundOnly ? 0 : 1)); status("Connected"); view(); },
     onHello: function(boot, restarted) { greeted = true; awayless = false; if (FUNNEL) tlink.tryNow(); if (restarted) status("The radio restarted: what it shows now is its fresh state", true); logReconcile(); },
     onText: onText,
     onBinary: function(buf) { if (buf.byteLength >= 16 && new DataView(buf).getUint16(0, true) === 0xFFFF) spectrumFrame(buf); else screenFrame(buf); },
@@ -1172,6 +1189,7 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
   function view() {
     const now = Date.now();
     if (link.up && !link.stalled) {
+      if (soundOnly) { $msg.prop("hidden", true); return; }
       if (now - lastFrame > 4000) $msg.text("No spectrum from the radio...").prop("hidden", false); else $msg.prop("hidden", true);
       return;
     }
@@ -1202,7 +1220,8 @@ body.app h2, body.app #intro, body.app #intro-away { display:none; }
     if (!link.up) ch.push({n: "Link", s: "off", t: link.retryIn() ? "retry in " + link.retryIn() + " s" : ""});
     else if (link.stalled) ch.push({n: "Link", s: "stale", t: "silent " + RadioLink.age(now - link.lastRx)});
     else ch.push({n: "Link", s: "ok", t: ""});
-    if (!link.up || link.stalled) ch.push({n: "Spectrum", s: "off", t: haveSp ? RadioLink.age(now - lastFrame) + " ago" : ""});
+    if (soundOnly) ch.push({n: "Spectrum", s: "off", t: "sound only"});
+    else if (!link.up || link.stalled) ch.push({n: "Spectrum", s: "off", t: haveSp ? RadioLink.age(now - lastFrame) + " ago" : ""});
     else if (now - lastFrame > 4000) ch.push({n: "Spectrum", s: "stale", t: RadioLink.age(now - lastFrame) + " ago"});
     else ch.push({n: "Spectrum", s: "ok", t: fpsText});
     if (!sndOn) ch.push({n: "Sound", s: "idle", t: "off"});
