@@ -52,7 +52,7 @@
 #define YAXIS_X     (X_LEFT - 8)      /* vertical index axis */
 #define MAX_MARKS   48
 #define MAX_MINOR_TICKS 201           /* 1 MHz / 5 kHz + 1 */
-#define MAX_MAJOR_TICKS 11            /* 1 MHz / 100 kHz + 1 */
+#define MAX_MAJOR_TICKS 11            /* max labelled ticks per screen (150 kHz / 20 kHz + 1) */
 
 /* Dynamic view: choose the narrowest span that keeps 2..VIS_TARGET stations on screen;
  * in very dense parts of the band the narrowest span wins, in sparse parts the widest. */
@@ -461,8 +461,18 @@ static void relayout(void) {
     }
 }
 
-/* 5 kHz ticks in grey; every 100 kHz a taller gold tick, grid line and label. */
+/* Spacing of the labelled (gold) ticks. Narrow windows get a label at least every 20 kHz
+ * so a 50/100 kHz view still has numbers on the axis; wider windows use 50/100/200 kHz. */
+static int32_t label_step_hz(void) {
+    if (view_span <= 150000L) return 20000L;
+    if (view_span <= 300000L) return 50000L;
+    if (view_span <= 600000L) return 100000L;
+    return 200000L;
+}
+
+/* 5 kHz ticks in grey; labelled ticks (gold) at a density that suits the current span. */
 static void update_axes(void) {
+    int32_t step = label_step_hz();
     int minor_count = (int)(view_span / MINOR_STEP);
     if (minor_count > MAX_MINOR_TICKS - 1) minor_count = MAX_MINOR_TICKS - 1;
 
@@ -472,7 +482,7 @@ static void update_axes(void) {
         if (i > minor_count) { lv_obj_add_flag(t, LV_OBJ_FLAG_HIDDEN); continue; }
         int32_t hz = view_lo + i * MINOR_STEP;
         if (hz > view_lo + view_span) { lv_obj_add_flag(t, LV_OBJ_FLAG_HIDDEN); continue; }
-        bool major = (hz % 100000L == 0);
+        bool major = (hz % step == 0);
         lv_coord_t x = freq_x(hz);
         if (major) {
             lv_obj_set_size(t, 2, 9);
@@ -489,9 +499,9 @@ static void update_axes(void) {
     }
 
     int maj = 0;
-    int32_t first100 = ((view_lo + 99999L) / 100000L) * 100000L;
-    for (int32_t hz = first100; hz <= view_lo + view_span && maj < MAX_MAJOR_TICKS;
-         hz += 100000L, maj++) {
+    int32_t first_label = ((view_lo + step - 1) / step) * step;
+    for (int32_t hz = first_label; hz <= view_lo + view_span && maj < MAX_MAJOR_TICKS;
+         hz += step, maj++) {
         lv_coord_t x = freq_x(hz);
         if (major_grid[maj]) {
             lv_obj_set_pos(major_grid[maj], x, 4);
@@ -675,7 +685,7 @@ static void build_axes(void) {
     /* vertical axis for station numbers */
     yaxis = grid_line(plot, YAXIS_X, TC(text_dim), LV_OPA_60, 2, 4, AXIS_Y - 4);
 
-    /* faint full-height grids + gold blocks + labels for 100 kHz */
+    /* faint full-height grids + gold blocks + labels for the labelled tick step */
     for (int i = 0; i < MAX_MAJOR_TICKS; i++) {
         major_grid[i] = grid_line(plot, X_LEFT, TC(text_head), LV_OPA_20, 1, 4, AXIS_Y - 4);
         lv_obj_add_flag(major_grid[i], LV_OBJ_FLAG_HIDDEN);
