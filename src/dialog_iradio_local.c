@@ -48,6 +48,7 @@
 
 #define HELPER      X6100_SBIN "/x6100-iradio"
 #define STATUS_FILE "/tmp/x6100-iradio.status"
+#define FAV_FILE    BOARD_DATA "/iradio/local_favorites.tsv"   /* own file, not the Web radio's */
 #define FFMPEG      "/usr/bin/ffmpeg"
 #define MAX_ST      450
 #define MAX_CC      300
@@ -61,7 +62,7 @@
 
 extern char **environ;
 
-typedef enum { LP_REGION, LP_TYPE, LP_STATIONS } local_phase_t;
+typedef enum { LP_REGION, LP_TYPE, LP_STATIONS, LP_FAV } local_phase_t;
 typedef enum { P_IDLE, P_CONNECTING, P_PLAYING, P_ERROR } play_state_t;
 typedef enum { END_USER, END_TX, END_HELPER, END_STALL, END_WRITE, END_SPAWN } play_end_t;
 
@@ -73,6 +74,9 @@ static int              countries_n, cc_sel;
 static local_phase_t    local_phase = LP_REGION;
 static char             local_region[24], local_type[16];
 static bool             kbd_open;   /* kept false: no search in this window */
+
+static iradio_station_t favs[MAX_ST];       /* persistent favourites, loaded from FAV_FILE */
+static int              favs_n;
 
 static iradio_station_t playing;
 static play_state_t     pstate;
@@ -94,18 +98,23 @@ typedef struct { int gen; play_end_t why; } play_done_t;
 static void construct_cb(lv_obj_t *parent);
 static void destruct_cb(void);
 static void key_cb(lv_event_t *e);
+static bool picking(void);
 static void play_cb(button_data_t *b);
+static void fav_add_cb(button_data_t *b);
+static void fav_list_cb(button_data_t *b);
 static void back_cb(button_data_t *b);
 static void region_cb(button_data_t *b);
 static const char *play_label(void);
 static void show(void);   /* the player callbacks call it before its definition */
 
-static button_data_t btn_play   = {.type = BTN_TEXT_FN, .label_fn = play_label, .press = play_cb};
-static button_data_t btn_back   = {.type = BTN_TEXT, .label = "Back", .press = back_cb};
-static button_data_t btn_region = {.type = BTN_TEXT, .label = "Region", .press = region_cb};
+static button_data_t btn_play    = {.type = BTN_TEXT_FN, .label_fn = play_label, .press = play_cb};
+static button_data_t btn_fav_add = {.type = BTN_TEXT, .label = "Fav+", .press = fav_add_cb};
+static button_data_t btn_fav_list= {.type = BTN_TEXT, .label = "Favs", .press = fav_list_cb};
+static button_data_t btn_back    = {.type = BTN_TEXT, .label = "Back", .press = back_cb};
+static button_data_t btn_region  = {.type = BTN_TEXT, .label = "Region", .press = region_cb};
 
 static buttons_page_t btn_page = {
-    .items = {&btn_play, &btn_back, &btn_region},
+    .items = {&btn_play, &btn_fav_add, &btn_fav_list, &btn_back, &btn_region},
 };
 
 static dialog_t dialog = {
@@ -383,6 +392,59 @@ static int local_filter_fill(const char *region, const char *type, iradio_statio
     return n;
 }
 
+/* ---------- favourites (own TSV file, same format as the Web radio's) ---------- */
+
+static void load_favs(void) {
+    favs_n = iradio_load(FAV_FILE, favs, MAX_ST);
+}
+
+static bool is_fav(const char *url) {
+    return favs_n > 0 && iradio_find(favs, favs_n, url) >= 0;
+}
+
+static void open_favs(void) {
+    load_favs();
+    local_phase = LP_FAV;
+    list_n = favs_n;
+    if (list_n > MAX_ST) list_n = MAX_ST;
+    memcpy(list, favs, sizeof(list[0]) * list_n);
+    sel = 0;
+    show();
+}
+
+/* Add/remove the station pointed to by list[sel]; works both in the station list and in Favs. */
+static void toggle_fav(void) {
+    const iradio_station_t *s;
+    int i;
+
+    if (kbd_open || picking() || !list_n || sel < 0 || sel >= list_n) return;
+    s = &list[sel];
+    load_favs();
+    i = iradio_find(favs, favs_n, s->url);
+    if (i >= 0) {
+        memmove(&favs[i], &favs[i + 1], sizeof(favs[0]) * (favs_n - i - 1));
+        favs_n--;
+    } else if (favs_n >= MAX_ST) {
+        msg_update_text_fmt("Favourites: %d at most", MAX_ST);
+        return;
+    } else {
+        favs[favs_n++] = *s;
+    }
+    if (!iradio_save(FAV_FILE, favs, favs_n)) {
+        msg_update_text_fmt("Favourites could not be saved");
+        load_favs();
+        return;
+    }
+    msg_update_text_fmt(i >= 0 ? "Removed from favourites: %s" : "Added to favourites: %s", s->name);
+    if (local_phase == LP_FAV) {
+        int keep = sel;
+        list_n = favs_n;
+        memcpy(list, favs, sizeof(list[0]) * list_n);
+        sel = keep < list_n ? keep : (list_n ? list_n - 1 : 0);
+    }
+    show();
+}
+
 /* Unique values of region or type into countries[]; name[] holds the full UTF-8 value.
  * Counts are accumulated in the same single pass as the unique values (the old code
  * called local_count() once per region/type, re-scanning all 1150 rows each time). */
@@ -445,7 +507,7 @@ static void pick_row(int i) {
 
 /* ---------- the window ---------- */
 
-static bool picking(void) { return local_phase != LP_STATIONS; }
+static bool picking(void) { return local_phase == LP_REGION || local_phase == LP_TYPE; }
 
 static int rows_shown(void) { return picking() ? countries_n : list_n; }
 static int *cur_sel(void) { return picking() ? &cc_sel : &sel; }
@@ -457,6 +519,7 @@ static const char *list_title(void) {
         snprintf(title, sizeof(title), "%s - %s", local_region, _("Type"));
         return title;
     }
+    if (local_phase == LP_FAV) return _("Local radio - Favourites");
     snprintf(title, sizeof(title), "%s - %s", local_region, local_type);
     return title;
 }
@@ -494,7 +557,8 @@ static void table_fill(void) {
             snprintf(info, sizeof(info), "%u %s", countries[r].stations, _("stations"));
         } else {
             const iradio_station_t *s = &list[r];
-            lv_table_set_cell_value_fmt(table, r, 0, "%s", s->name);
+            lv_table_set_cell_value_fmt(table, r, 0, "%s%s",
+                                        local_phase == LP_FAV ? "" : is_fav(s->url) ? "* " : "", s->name);
             iradio_info(s, every, info, sizeof(info), _("not playable"));
         }
         lv_table_set_cell_value_fmt(table, r, 1, "%s", info);
@@ -602,7 +666,7 @@ static void key_cb(lv_event_t *e) {
         case LV_KEY_RIGHT: case LV_KEY_DOWN: move_sel(1); break;
         case LV_KEY_ENTER: press(); break;
         case LV_KEY_ESC:
-            if (local_phase == LP_STATIONS) open_types();
+            if (local_phase == LP_STATIONS || local_phase == LP_FAV) open_types();
             else if (local_phase == LP_TYPE) open_regions();
             else dialog_destruct();
             break;
@@ -652,7 +716,7 @@ static void play_cb(button_data_t *b) {
 static void back_cb(button_data_t *b) {
     (void)b;
     if (kbd_open) return;
-    if (local_phase == LP_STATIONS) open_types();
+    if (local_phase == LP_STATIONS || local_phase == LP_FAV) open_types();
     else if (local_phase == LP_TYPE) open_regions();
     else dialog_destruct();
 }
@@ -661,6 +725,22 @@ static void region_cb(button_data_t *b) {
     (void)b;
     if (kbd_open) return;
     open_regions();
+}
+
+static void fav_add_cb(button_data_t *b) {
+    (void)b;
+    toggle_fav();
+}
+
+static void fav_list_cb(button_data_t *b) {
+    (void)b;
+    if (kbd_open) return;
+    load_favs();
+    if (!favs_n) {
+        msg_update_text_fmt("No favourites yet - use Fav+ on a station");
+        return;
+    }
+    open_favs();
 }
 
 /* ---------- lifecycle ---------- */
@@ -673,7 +753,8 @@ static void construct_cb(lv_obj_t *parent) {
     lv_label_set_long_mode(frame.head_left, LV_LABEL_LONG_DOT);
     lv_label_set_recolor(frame.status, false);
     every = ffmpeg_here();
-    lv_label_set_text(frame.status, "1150 built-in stations - browse by region and type");
+    load_favs();
+    lv_label_set_text(frame.status, "1150 stations - Fav+ saves, Favs browses favourites");
 
     body = lv_obj_create(dialog.obj);
     lv_obj_remove_style_all(body);
