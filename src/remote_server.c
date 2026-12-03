@@ -2422,15 +2422,22 @@ static void handle_text(client_t *c, char *text) {
         role_tell(c);
         ctl_tell(c);
     } else if (!strcmp(a[0], "pair?")) {
-        int wait = pair_show(NULL, 0, false);
-        if (!wait)
-            client_text(c, "pairing code shown on the radio for 2 min");
-        else if (wait < 120)
-            client_textf(c, "err pairing paused: a new code in %d s, or Settings > General > BROWSER REMOTE > Pair code "
-                            "on the radio", wait);
-        else
-            client_textf(c, "err pairing paused: a new code in %d min after wrong codes, or Settings > General > "
-                            "BROWSER REMOTE > Pair code on the radio", (wait + 59) / 60);
+        /* Custom: pair on request, no six-digit code (trusted LAN only; Funnel is refused above). */
+        char token[TOKEN_LEN + 1];
+        char name[32];
+        name_clean(name, sizeof(name), n >= 2 ? a[1] : "browser");
+        int i = sess_new(name, c->ip, token);
+        if (i < 0)
+            client_text(c, "err pairing refused: no room for another browser, revoke one in Sessions");
+        else {
+            c->sess  = i;
+            c->role  = sessions[i].role;
+            c->tx_ok = sessions[i].tx;
+            client_textf(c, "paired %s %s %d", token, role_name(c->role), c->tx_ok ? 1 : 0);
+            role_tell(c);
+            ctl_tell(c);
+            LV_LOG_USER("remote: auto-paired %s (%s) as %s", name, c->ip, role_name(c->role));
+        }
     } else if (!strcmp(a[0], "unpair")) {
         if (c->sess >= 0)
             sess_revoke(c->sess);     /* closes this socket too */

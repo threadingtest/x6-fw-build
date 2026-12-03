@@ -124,7 +124,12 @@
   Session.prototype.onOpen = function() {
     const tok = load(TOKEN_KEY);
     if (tok) { this.pending = true; this.o.send("auth " + tok); }
-    else this.pending = false;
+    else {
+      /* Custom: pair automatically on the LAN, no six-digit code to type. */
+      this.pending = false;
+      const nm = load(NAME_KEY) || "Browser";
+      this.o.send("pair? " + nm);
+    }
   };
   Session.prototype.onText = function(head, body) {
     const w = body.split(" ");
@@ -264,21 +269,20 @@
   };
   Session.prototype.pairOpen = function() {
     const self = this;
-    if (!this.pairing) { this.pairing = true; this.o.send("pair?"); }
-    const code = $("<input inputmode='numeric' pattern='[0-9]*' maxlength='6' autocomplete='off' placeholder='6 digits'>");
+    /* Custom: no six-digit code. Ask the radio to pair this browser straight away. */
     const name = $("<input maxlength='24' autocomplete='off' placeholder='for example Kitchen phone'>").val(load(NAME_KEY) || "");
     const body = $("<div>").append(
-      $("<p>").text("This browser only watches until it is paired, once. A six-digit code is now on the radio's screen for two minutes (Settings › General › BROWSER REMOTE › Pair code shows it again). Type it here, and a name for this browser."),
-      $("<label>").text("Code").append(code), $("<label>").text("This browser's name").append(name),
+      $("<p>").text("This browser only watches until it is paired, once. Pairing is automatic on the radio's own network: give this browser a name and press Pair."),
+      $("<label>").text("This browser's name").append(name),
       this.pairError ? $("<p class='err'>").text(this.pairError) : "");
     const go = function() {
-      const c = code.val().trim(), n = name.val().trim();
-      if (!/^\d{6}$/.test(c)) { code.trigger("focus"); return; }
+      const n = name.val().trim();
       if (!n) { name.trigger("focus"); return; }
-      store(NAME_KEY, n); self.pairError = null;
-      self.o.send("pair " + c + " " + n);
+      store(NAME_KEY, n); self.pairError = null; self.pairing = true;
+      self.o.send("pair? " + n);
+      popClose();
     };
-    code.add(name).on("keydown", function(e) { if (e.key === "Enter") { e.preventDefault(); go(); } });
+    name.on("keydown", function(e) { if (e.key === "Enter") { e.preventDefault(); go(); } });
     popup("Pair this browser", body, [{t: "Pair", primary: true, cb: go, keep: true}, {t: "Cancel", cb: function() { self.pairing = false; }}]);
   };
   Session.prototype.ctlClick = function() {

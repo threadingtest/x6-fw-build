@@ -84,7 +84,7 @@
 % if get('funnel', False):
 <p class="sub" id="intro-away">The radio's own screen from away, through Tailscale Funnel, with its keys and knobs and the audio both ways. Only a browser paired with the radio at home gets in; you remain the control operator of every transmission. The <a href="/panel">Panel</a> works the radio natively.</p>
 % else:
-<p class="sub" id="intro">The radio in your browser: the screen live, the keys and knobs as on the front panel, the audio both ways. What the radio shows and does, you see and do here, from a phone, a tablet or a PC on the same network. Hold PTT to transmit. Anyone on the network can watch this page; a browser operates the radio only once it is paired with a code shown on the radio, and one paired browser (or the radio's own keys, or a TCI client) controls the radio at a time.</p>
+<p class="sub" id="intro">The radio in your browser: the screen live, the keys and knobs as on the front panel, the audio both ways. What the radio shows and does, you see and do here, from a phone, a tablet or a PC on the same network. Hold PTT to transmit. Anyone on the network can watch this page; on the radio's own network a browser pairs and operates automatically when the page opens (no code to type), and one browser (or the radio's own keys, or a TCI client) controls the radio at a time.</p>
 % end
 
 <div class="rm-bar">
@@ -139,7 +139,7 @@
 <p class="sub" style="margin-top:14px">Keyboard: F1–F5, ← → the main knob, Shift + ← → faster, [ ] volume, PageUp/PageDown the MFK, Enter the MFK push, Space PTT. Knobs: drag around the ring, or the mouse wheel over it; a click or a tap on VOL or the MFK is its push, held for a long press. Sound starts on a tap (browsers ask for one). <span id="httpsnote">Mic needs an https page: <a id="httpslink" href="#">https://this radio/remote</a> (the browser warns of the radio's own certificate: accept it, once for that address).</span></p>
 
 <script src="/static/js/radio_link.js?v=2"></script>
-<script src="/static/js/radio_session.js?v=9"></script>
+<script src="/static/js/radio_session.js?v=10"></script>
 <script>
 (function() {
   "use strict";
