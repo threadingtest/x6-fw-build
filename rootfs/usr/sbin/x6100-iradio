@@ -377,20 +377,37 @@ def icy_title(meta):
 
 def pump(src, dst, metaint, on_title):
     """The audio of src into dst, the ICY metadata taken out (metaint bytes of audio between blocks, 0: none) and
-    each title given to on_title. Returns at the end of src"""
+    each title given to on_title. Returns at the end of src. Audio is forwarded as soon as it arrives: read1 never
+    waits to fill a whole buffer, so a slow station cannot starve the decoder (and the speaker) between blocks."""
+    read1 = getattr(src, "read1", src.read)   # HTTPResponse has read1; a plain test stream may not
+    if not metaint:
+        while True:
+            chunk = read1(8192)
+            if not chunk:
+                return
+            dst.write(chunk)
+            dst.flush()                       # straight into the decoder, not held in Python's pipe buffer
+        return
+    # ICY metadata: forward every audio byte as it arrives, but keep the metaint boundary exact so the length
+    # byte and the metadata block after it are read at the right place.
+    left = metaint
     while True:
-        chunk = src.read(metaint if metaint else 8192)
+        chunk = read1(min(left, 8192))
         if not chunk:
             return
         dst.write(chunk)
-        if metaint:
-            n = src.read(1)
-            if not n:
-                return
-            if n[0]:
-                t = icy_title(src.read(n[0] * 16))
-                if t is not None:
-                    on_title(t)
+        dst.flush()
+        left -= len(chunk)
+        if left:
+            continue
+        n = src.read(1)                       # one byte: read it exactly
+        if not n:
+            return
+        if n[0]:
+            t = icy_title(src.read(n[0] * 16))
+            if t is not None:
+                on_title(t)
+        left = metaint
 
 
 NOT_HERE = "not playable on this card image (MP3 only): a newer image plays it"
@@ -548,7 +565,7 @@ def cmd_play(args):
         misses = 0 if time.time() - started > 60 else misses + 1
         if misses >= 3:
             raise Fail(err)
-        time.sleep(2)
+        time.sleep(1)                    # back on air sooner after a dropped stream
 
 
 def main(argv):
