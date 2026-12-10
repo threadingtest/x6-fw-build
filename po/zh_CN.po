@@ -18229,3 +18229,7 @@ msgstr "正在播放"
 
 msgid "Internet stream"
 msgstr "网络音频流"
+
+#: src/dialog_iradio_local.c visualiser style caption
+msgid "Style"
+msgstr "风格"
