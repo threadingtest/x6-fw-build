@@ -18213,3 +18213,19 @@ msgstr "设置"
 #~ msgid "Not set by NTP or a GPS: set it below, or join WiFi (step 1)"
 #~ msgstr "未由 NTP 或 GPS 设置: 在下面设置, 或连接 WiFi (第 1 步)"
 
+
+#: src/dialog_iradio_local.c full-screen audio visualiser
+msgid "Excellent"
+msgstr "极佳"
+
+msgid "Quality"
+msgstr "质量"
+
+msgid "Buffer"
+msgstr "缓冲"
+
+msgid "Now playing"
+msgstr "正在播放"
+
+msgid "Internet stream"
+msgstr "网络音频流"
