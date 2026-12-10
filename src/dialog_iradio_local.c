@@ -30,6 +30,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -59,6 +60,31 @@
 #define TABLE_H     (APP_FRAME_BODY_H - NOW_H - 2)
 
 #define VF(n) (theme_shape.vision ? font_down(&sony_##n, VISION_FONT_STEPS - 1) : &sony_##n)
+
+/* ---------- full-screen audio visualiser ---------- */
+#define VIS_BANDS   32                 /* spectrum bars */
+#define VIS_FFT     512                /* samples per analysis frame (~11.6 ms @44.1k) */
+#define VIS_RATE    44100
+#define VIS_HIST    24                /* history frames kept */
+#define VIS_H       120               /* analyser area height */
+#define VIS_W       (APP_FRAME_W - 24)
+#define VIS_X       12
+#define VIS_Y       66
+#define VIS_BAR_W   16
+#define VIS_GAP     2
+#define VIS_BASE    (VIS_Y + VIS_H - 20)
+
+typedef struct {
+    float   bands[VIS_BANDS];         /* 0..1 smoothed spectrum, low..high */
+    float   level;                    /* 0..1 overall audio level */
+    int     kbps;                     /* stream bitrate, 0 if unknown */
+    int     delay_ms;                 /* audio buffer delay: low = healthy stream */
+    float   quality;                  /* 0..1 derived playback quality */
+} vis_frame_t;
+
+/* 32 bands, logarithmic 55 Hz .. 15 kHz. Coefficients calculated once at startup. */
+static float VIS_FREQS[VIS_BANDS];
+static float VIS_COEFF[VIS_BANDS];
 
 extern char **environ;
 
@@ -92,6 +118,17 @@ static app_frame_t frame;
 static lv_obj_t   *body, *now_lbl, *info_lbl, *table;
 static lv_timer_t *status_timer;
 
+/* full-screen visualiser (GUI thread objects; spectrum written by player thread) */
+static bool        vis_on;             /* full-screen analyser visible */
+static lv_obj_t   *vis_scr;            /* the overlay */
+static lv_obj_t   *vis_bars[VIS_BANDS];
+static lv_obj_t   *vis_peak[VIS_BANDS];
+static lv_obj_t   *vis_level, *vis_lvl_lbl, *vis_q_lbl, *vis_meta_lbl, *vis_title, *vis_sub;
+static lv_obj_t   *vis_hist;           /* waterfall of past spectra */
+static lv_timer_t *vis_timer;
+static vis_frame_t vis_frame;          /* latest analysis, written by player thread */
+static atomic_bool vis_updated;        /* set when a fresh frame is ready */
+
 typedef struct { int gen; char url[256]; char uuid[40]; } play_job_t;
 typedef struct { int gen; play_end_t why; } play_done_t;
 
@@ -106,6 +143,8 @@ static void back_cb(button_data_t *b);
 static void region_cb(button_data_t *b);
 static const char *play_label(void);
 static void show(void);   /* the player callbacks call it before its definition */
+static void vis_show(bool on);
+static void vis_update(void);
 
 static button_data_t btn_play    = {.type = BTN_TEXT_FN, .label_fn = play_label, .press = play_cb};
 static button_data_t btn_fav_add = {.type = BTN_TEXT, .label = "Fav+", .press = fav_add_cb};
@@ -189,6 +228,63 @@ static bool keep_playing(void) {
            !radio_get_ptt();
 }
 
+/* ---------- spectrum analysis (player thread) ---------- */
+
+/* Goertzel: one 32-band logarithmic spectrum per VIS_FFT samples. Result is written
+ * into vis_frame and flagged with vis_updated; the GUI timer picks it up. */
+static void vis_init_freqs(void) {
+    for (int b = 0; b < VIS_BANDS; b++) {
+        VIS_FREQS[b] = 55.0f * powf(15000.0f / 55.0f, (float)b / (VIS_BANDS - 1));
+        VIS_COEFF[b] = 2.0f * cosf(2.0f * 3.14159265f * VIS_FREQS[b] / VIS_RATE);
+    }
+}
+
+static void vis_feed(const int16_t *s, size_t n, int delay_ms) {
+    static int16_t acc[VIS_FFT];
+    static int    acc_n;
+    static float  smooth[VIS_BANDS];
+    int k, b;
+
+    vis_frame.delay_ms = delay_ms;
+    /* Quality: healthy when buffer delay is low; degraded with a large backlog. */
+    float q = 1.0f - (float)delay_ms / 1200.0f;
+    if (q < 0.1f) q = 0.1f; else if (q > 1) q = 1;
+    vis_frame.quality = q;
+
+    for (size_t i = 0; i < n; i++) {
+        acc[acc_n++] = s[i];
+        if (acc_n < VIS_FFT) continue;
+        acc_n = 0;
+
+        for (b = 0; b < VIS_BANDS; b++) {
+            float coeff = VIS_COEFF[b];
+            float q1 = 0, q2 = 0;
+            for (k = 0; k < VIS_FFT; k++) {
+                float v = acc[k] / 32768.0f;
+                float q0 = v + coeff * q1 - q2;
+                q2 = q1; q1 = q0;
+            }
+            float power = q1 * q1 + q2 * q2 - coeff * q1 * q2;
+            float mag   = sqrtf(power > 0 ? power : 0) / (VIS_FFT / 2.0f);
+            float db    = 20.0f * log10f(mag + 1e-7f);
+            float v     = (db + 62.0f) / 62.0f;           /* -62..0 dB -> 0..1 */
+            if (v < 0) v = 0; else if (v > 1) v = 1;
+            v *= 1.0f + 0.85f * (float)b / (VIS_BANDS - 1); /* gentle high-band lift */
+            if (v > 1) v = 1;
+            smooth[b] += (v - smooth[b]) * 0.4f;           /* temporal smoothing */
+            vis_frame.bands[b] = smooth[b];
+        }
+
+        float sum = 0;
+        for (k = 0; k < VIS_FFT; k++) { float v = acc[k] / 32768.0f; sum += v * v; }
+        float rms = sqrtf(sum / VIS_FFT);
+        float lv  = (20.0f * log10f(rms + 1e-7f) + 46.0f) / 46.0f;
+        if (lv < 0) lv = 0; else if (lv > 1) lv = 1;
+        vis_frame.level += (lv - vis_frame.level) * 0.3f;
+        atomic_store(&vis_updated, true);
+    }
+}
+
 static void play_done_cb(void *arg);
 
 static void *play_thread(void *arg) {
@@ -231,7 +327,11 @@ static void *play_thread(void *arg) {
                 started = true;
             }
             int res = audio_listen_play(AUDIO_USER_STATION, buf.s, have / 2, keep_playing, STALL_MS);
-            if (res == 0) meter_audio_feed(buf.s, have / 2, audio_listen_delay_ms(AUDIO_USER_STATION));
+            if (res == 0) {
+                int dly = audio_listen_delay_ms(AUDIO_USER_STATION);
+                vis_feed(buf.s, have / 2, dly);
+                meter_audio_feed(buf.s, have / 2, dly);
+            }
             if (res == -1) {
                 done.why = atomic_load(&play_on) ? END_TX : END_USER;
                 break;
@@ -264,9 +364,13 @@ static void read_status(void) {
     }
     fclose(f);
     if (!strcmp(line[0], "playing")) {
+        bool was = pstate == P_PLAYING;
         pstate = P_PLAYING;
         snprintf(pdetail, sizeof(pdetail), "%s", line[1]);
         snprintf(ptitle, sizeof(ptitle), "%s", line[2]);
+        /* enter the full-screen analyser as soon as audio starts */
+        if (!was && atomic_load(&play_on)) vis_show(true);
+        else vis_update();
     } else if (!strcmp(line[0], "connecting")) {
         pstate = P_CONNECTING;
         snprintf(pdetail, sizeof(pdetail), "%s", line[1]);
@@ -284,6 +388,7 @@ static void play_done_cb(void *arg) {
     play_done_t *d = arg;
 
     if (d->gen != play_gen) return;
+    vis_show(false);
     if (dialog.run) {
         ptitle[0] = 0;
         switch (d->why) {
@@ -323,6 +428,7 @@ static void play_done_cb(void *arg) {
 static void stop_play(void) {
     pending_on = false;
     atomic_store(&play_on, false);
+    vis_show(false);
     meter_audio_end();
 }
 
@@ -627,7 +733,13 @@ static void table_draw_cb(lv_event_t *e) {
 static void status_timer_cb(lv_timer_t *t) {
     (void)t;
     if (atomic_load(&play_on)) read_status();
+    if (vis_on) vis_update();
     show_state();
+}
+
+static void now_click_cb(lv_event_t *e) {
+    (void)e;
+    if (atomic_load(&play_on) && !vis_on) vis_show(true);
 }
 
 static void move_sel(int d) {
@@ -662,11 +774,12 @@ static void key_cb(lv_event_t *e) {
     uint32_t key = *((uint32_t *)lv_event_get_param(e));
     if (kbd_open) return;
     switch (key) {
-        case LV_KEY_LEFT: case LV_KEY_UP:    move_sel(-1); break;
-        case LV_KEY_RIGHT: case LV_KEY_DOWN: move_sel(1); break;
-        case LV_KEY_ENTER: press(); break;
+        case LV_KEY_LEFT: case LV_KEY_UP:    if (!vis_on) move_sel(-1); break;
+        case LV_KEY_RIGHT: case LV_KEY_DOWN: if (!vis_on) move_sel(1); break;
+        case LV_KEY_ENTER: if (!vis_on) press(); break;
         case LV_KEY_ESC:
-            if (local_phase == LP_STATIONS || local_phase == LP_FAV) open_types();
+            if (vis_on) vis_show(false);          /* leave full-screen, keep playing */
+            else if (local_phase == LP_STATIONS || local_phase == LP_FAV) open_types();
             else if (local_phase == LP_TYPE) open_regions();
             else dialog_destruct();
             break;
@@ -743,6 +856,189 @@ static void fav_list_cb(button_data_t *b) {
     open_favs();
 }
 
+/* ---------- full-screen visualiser (GUI thread) ---------- */
+
+static lv_color_t vis_bar_color(int b, float v) {
+    /* hue sweeps cyan -> green -> yellow -> red as bands rise in level */
+    uint16_t h = (uint16_t)(200 - 200 * v) + (uint16_t)(b * 2);
+    return lv_color_hsv_to_rgb(h % 360, 85, 100);
+}
+
+static void vis_build(lv_obj_t *parent) {
+    vis_scr = lv_obj_create(parent);
+    lv_obj_remove_style_all(vis_scr);
+    lv_obj_set_size(vis_scr, DIALOG_W - 2, DIALOG_H - 2);
+    lv_obj_set_style_bg_color(vis_scr, TC(bg), 0);
+    lv_obj_set_style_bg_opa(vis_scr, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(vis_scr, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(vis_scr, LV_OBJ_FLAG_HIDDEN);
+
+    vis_title = lv_label_create(vis_scr);
+    lv_obj_set_style_text_font(vis_title, VF(24), 0);
+    lv_obj_set_style_text_color(vis_title, TC(accent), 0);
+    lv_label_set_long_mode(vis_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(vis_title, VIS_W);
+    lv_obj_set_pos(vis_title, VIS_X, 10);
+
+    vis_sub = lv_label_create(vis_scr);
+    lv_obj_set_style_text_font(vis_sub, VF(20), 0);
+    lv_obj_set_style_text_color(vis_sub, TC(text_dim), 0);
+    lv_obj_set_width(vis_sub, VIS_W);
+    lv_obj_set_pos(vis_sub, VIS_X, 36);
+
+    /* analyser panel background */
+    lv_obj_t *panel = lv_obj_create(vis_scr);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_size(panel, VIS_W, VIS_H);
+    lv_obj_set_pos(panel, VIS_X, VIS_Y);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(panel, TC(panel), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_40, 0);
+    lv_obj_set_style_border_color(panel, TC(dialog_border), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_border_opa(panel, LV_OPA_60, 0);
+    lv_obj_set_style_radius(panel, 6, 0);
+
+    int bw = VIS_BAR_W, gap = VIS_GAP;
+    int x0 = (VIS_W - (VIS_BANDS * bw + (VIS_BANDS - 1) * gap)) / 2;
+    for (int b = 0; b < VIS_BANDS; b++) {
+        vis_bars[b] = lv_obj_create(panel);
+        lv_obj_remove_style_all(vis_bars[b]);
+        lv_obj_set_size(vis_bars[b], bw, 2);
+        lv_obj_set_pos(vis_bars[b], x0 + b * (bw + gap), VIS_BASE - VIS_Y - 2);
+        lv_obj_set_style_radius(vis_bars[b], 2, 0);
+        lv_obj_set_style_bg_color(vis_bars[b], TC(accent), 0);
+        lv_obj_set_style_bg_opa(vis_bars[b], LV_OPA_COVER, 0);
+        lv_obj_clear_flag(vis_bars[b], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+        vis_peak[b] = lv_obj_create(panel);
+        lv_obj_remove_style_all(vis_peak[b]);
+        lv_obj_set_size(vis_peak[b], bw, 3);
+        lv_obj_set_pos(vis_peak[b], x0 + b * (bw + gap), VIS_BASE - VIS_Y - 2);
+        lv_obj_set_style_radius(vis_peak[b], 1, 0);
+        lv_obj_set_style_bg_color(vis_peak[b], TC(text_head), 0);
+        lv_obj_set_style_bg_opa(vis_peak[b], LV_OPA_COVER, 0);
+        lv_obj_clear_flag(vis_peak[b], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    /* level meter + quality + meta */
+    vis_lvl_lbl = lv_label_create(vis_scr);
+    lv_obj_set_style_text_font(vis_lvl_lbl, VF(20), 0);
+    lv_obj_set_style_text_color(vis_lvl_lbl, TC(text_dim), 0);
+    lv_obj_set_pos(vis_lvl_lbl, VIS_X, VIS_Y + VIS_H + 8);
+
+    vis_level = lv_obj_create(vis_scr);
+    lv_obj_remove_style_all(vis_level);
+    lv_obj_set_size(vis_level, VIS_W, 14);
+    lv_obj_set_pos(vis_level, VIS_X, VIS_Y + VIS_H + 34);
+    lv_obj_set_style_radius(vis_level, 7, 0);
+    lv_obj_set_style_bg_color(vis_level, TC(side), 0);
+    lv_obj_set_style_bg_opa(vis_level, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(vis_level, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    vis_q_lbl = lv_label_create(vis_scr);
+    lv_obj_set_style_text_font(vis_q_lbl, VF(20), 0);
+    lv_obj_set_style_text_color(vis_q_lbl, TC(text), 0);
+    lv_obj_set_pos(vis_q_lbl, VIS_X, VIS_Y + VIS_H + 56);
+
+    vis_meta_lbl = lv_label_create(vis_scr);
+    lv_obj_set_style_text_font(vis_meta_lbl, VF(18), 0);
+    lv_obj_set_style_text_color(vis_meta_lbl, TC(text_dim), 0);
+    lv_obj_set_pos(vis_meta_lbl, VIS_X, VIS_Y + VIS_H + 84);
+    lv_obj_set_width(vis_meta_lbl, VIS_W);
+    lv_label_set_long_mode(vis_meta_lbl, LV_LABEL_LONG_DOT);
+}
+
+static void vis_timer_cb(lv_timer_t *t) {
+    (void)t;
+    if (!vis_on || !vis_scr) return;
+    if (!atomic_exchange(&vis_updated, false)) return;
+
+    static float peaks[VIS_BANDS];
+    int maxh = VIS_H - 34;
+    for (int b = 0; b < VIS_BANDS; b++) {
+        float v = vis_frame.bands[b];
+        int h = (int)(v * maxh);
+        if (h < 2) h = 2;
+        lv_obj_set_height(vis_bars[b], h);
+        lv_obj_set_y(vis_bars[b], (VIS_BASE - VIS_Y) - h);
+        lv_obj_set_style_bg_color(vis_bars[b], vis_bar_color(b, v), 0);
+
+        if (v >= peaks[b]) peaks[b] = v;
+        else peaks[b] -= 0.02f;
+        if (peaks[b] < v) peaks[b] = v;
+        if (peaks[b] < 0) peaks[b] = 0;
+        lv_obj_set_y(vis_peak[b], (VIS_BASE - VIS_Y) - (int)(peaks[b] * maxh) - 3);
+        lv_obj_set_style_bg_opa(vis_peak[b], peaks[b] > 0.02f ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+
+    int lv_w = (int)(vis_frame.level * VIS_W);
+    if (lv_w < 4) lv_w = 4;
+    /* resize the level bar via a child scale object */
+    lv_obj_t *fill = lv_obj_get_child(vis_level, 0);
+    if (!fill) {
+        fill = lv_obj_create(vis_level);
+        lv_obj_remove_style_all(fill);
+        lv_obj_set_style_radius(fill, 7, 0);
+        lv_obj_clear_flag(fill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+    lv_obj_set_size(fill, lv_w, 14);
+    lv_obj_set_style_bg_color(fill, vis_bar_color(0, vis_frame.level), 0);
+    lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, 0);
+
+    const char *state = pstate == P_PLAYING ? _("Playing") : pstate == P_CONNECTING ? _("Connecting") : _("Stopped");
+    lv_label_set_text_fmt(vis_lvl_lbl, "%s   %d%%", state, (int)(vis_frame.level * 100));
+
+    int q = (int)(vis_frame.quality * 100);
+    if (q > 100) q = 100;
+    const char *qtxt = q >= 85 ? _("Excellent") : q >= 65 ? _("Good") : q >= 40 ? _("Fair") : _("Poor");
+    lv_label_set_text_fmt(vis_q_lbl, "%s: %s   %s: %d", _("Quality"), qtxt, _("Buffer"), vis_frame.delay_ms);
+
+    /* bitrate from the status detail, e.g. "MP3 128 kbps" (GUI thread owns pdetail) */
+    static int last_kbps;
+    if (pdetail[0]) {
+        const char *p = strstr(pdetail, "kbps");
+        if (p) {
+            const char *q = p;
+            while (q > pdetail && q[-1] >= '0' && q[-1] <= '9') q--;
+            if (q < p) { int v = atoi(q); if (v > 0 && v < 10000) last_kbps = v; }
+        }
+    }
+    char meta[160];
+    if (last_kbps > 0)
+        snprintf(meta, sizeof(meta), "%s  |  %d kbps  |  %s", playing.name, last_kbps, pdetail);
+    else
+        snprintf(meta, sizeof(meta), "%s  |  %s", playing.name, pdetail);
+    if (strcmp(lv_label_get_text(vis_meta_lbl), meta)) lv_label_set_text(vis_meta_lbl, meta);
+}
+
+static void vis_show(bool on) {
+    if (!vis_scr) return;
+    if (on == vis_on) return;
+    vis_on = on;
+    if (on) {
+        memset(&vis_frame, 0, sizeof(vis_frame));
+        for (int b = 0; b < VIS_BANDS; b++) {
+            lv_obj_set_height(vis_bars[b], 2);
+            lv_obj_set_y(vis_bars[b], VIS_BASE - VIS_Y - 2);
+        }
+        lv_label_set_text(vis_title, playing.name[0] ? playing.name : _("Now playing"));
+        lv_label_set_text(vis_sub, ptitle[0] ? ptitle : _("Internet stream"));
+        lv_obj_clear_flag(vis_scr, LV_OBJ_FLAG_HIDDEN);
+        if (!vis_timer) vis_timer = lv_timer_create(vis_timer_cb, 60, NULL);
+    } else {
+        lv_obj_add_flag(vis_scr, LV_OBJ_FLAG_HIDDEN);
+        if (vis_timer) { lv_timer_del(vis_timer); vis_timer = NULL; }
+        atomic_store(&vis_updated, false);
+    }
+}
+
+static void vis_update(void) {
+    if (!vis_on || !vis_scr) return;
+    if (playing.name[0]) lv_label_set_text(vis_title, playing.name);
+    if (ptitle[0]) lv_label_set_text(vis_sub, ptitle);
+}
+
 /* ---------- lifecycle ---------- */
 
 static void construct_cb(lv_obj_t *parent) {
@@ -767,6 +1063,7 @@ static void construct_cb(lv_obj_t *parent) {
     lv_label_set_long_mode(now_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(now_lbl, 12, 4);
     lv_obj_set_width(now_lbl, APP_FRAME_W - 24);
+    lv_obj_add_flag(now_lbl, LV_OBJ_FLAG_CLICKABLE);
 
     info_lbl = lv_label_create(body);
     lv_obj_set_style_text_font(info_lbl, VF(20), 0);
@@ -810,6 +1107,13 @@ static void construct_cb(lv_obj_t *parent) {
     pstate   = P_IDLE;
     pdetail[0] = ptitle[0] = 0;
     memset(&playing, 0, sizeof(playing));
+
+    vis_init_freqs();
+    atomic_store(&vis_updated, false);
+    vis_on = false;
+    vis_build(dialog.obj);
+    lv_obj_add_event_cb(now_lbl, now_click_cb, LV_EVENT_CLICKED, NULL);
+
     open_regions();
     status_timer = lv_timer_create(status_timer_cb, 500, NULL);
 }
@@ -820,6 +1124,9 @@ static void destruct_cb(void) {
         lv_timer_del(status_timer);
         status_timer = NULL;
     }
+    if (vis_timer) { lv_timer_del(vis_timer); vis_timer = NULL; }
+    vis_on = false;
+    vis_scr = NULL;
     play_gen++;
     body = now_lbl = info_lbl = table = NULL;
 }
