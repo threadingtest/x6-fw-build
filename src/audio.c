@@ -64,6 +64,7 @@ static pa_stream            *user_stm[AUDIO_USERS];
 static bool                 listen_cut[AUDIO_USERS];    /* a key cut the listener since its begin */
 static uint64_t             cut_ms[AUDIO_USERS];        /* when the last cut came (get_time) */
 #define LISTEN_PIECE        1024    /* samples a write: a stream may never have room for a much bigger one */
+#define AUDIO_LISTEN_BUFFER_MS 2000 /* network-radio playback buffer: absorbs WiFi/network jitter */
 
 
 /* On the mainloop thread, with its lock held */
@@ -653,7 +654,10 @@ int audio_user_open(audio_user_t u) {
     audio_user_close(u);    /* one stream a user */
     phones = btaudio_hp_sink(sink, sizeof(sink));
     memset(&attr, 0xff, sizeof(attr));
-    attr.tlength = pa_usec_to_bytes(AUDIO_RATE_MS * PA_USEC_PER_MSEC, &spec) * 8;     /* 800 ms, as the speaker's */
+    /* Network radio (station) gets a deeper buffer so WiFi/network jitter cannot starve the decoder;
+     * Zello / SVX / DMR / speech keep the original 800 ms for low latency. */
+    attr.tlength = pa_usec_to_bytes(AUDIO_RATE_MS * PA_USEC_PER_MSEC, &spec) *
+                   (u == AUDIO_USER_STATION ? AUDIO_LISTEN_BUFFER_MS / AUDIO_RATE_MS : 8);
 
     pthread_mutex_lock(&owner_lock);
     pa_threaded_mainloop_lock(mloop);
@@ -875,8 +879,9 @@ int audio_listen_delay_ms(audio_user_t u) {
         size_t room = pa_stream_writable_size(s);
 
         pa_threaded_mainloop_unlock(mloop);
-        ms = AUDIO_RATE_MS * 8 - (room == (size_t)-1 ? 0 : (int)(room / 2 * 1000 / AUDIO_PLAY_RATE));
-        ms = LV_CLAMP(0, ms, AUDIO_RATE_MS * 8);
+        int budget = (u == AUDIO_USER_STATION) ? AUDIO_LISTEN_BUFFER_MS : AUDIO_RATE_MS * 8;
+        ms = budget - (room == (size_t)-1 ? 0 : (int)(room / 2 * 1000 / AUDIO_PLAY_RATE));
+        ms = LV_CLAMP(0, ms, budget);
     }
     pthread_mutex_unlock(&owner_lock);
     return ms;
