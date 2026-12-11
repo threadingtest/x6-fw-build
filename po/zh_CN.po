@@ -18233,3 +18233,19 @@ msgstr "网络音频流"
 #: src/dialog_iradio_local.c visualiser style caption
 msgid "Style"
 msgstr "风格"
+
+#: src/dialog_iradio_local.c visualiser style names
+msgid "Spectrum"
+msgstr "频谱"
+
+msgid "Waterfall"
+msgstr "瀑布"
+
+msgid "Wave"
+msgstr "波形"
+
+msgid "Ring"
+msgstr "光环"
+
+msgid "Meter"
+msgstr "电平表"
