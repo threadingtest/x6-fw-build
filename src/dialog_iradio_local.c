@@ -36,11 +36,13 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -159,8 +161,10 @@ static lv_obj_t   *vis_hist;           /* waterfall of past spectra */
 static lv_obj_t   *vis_l1_bar, *vis_l2_bar;   /* two-stage buffer gauges */
 static lv_obj_t   *vis_l1_lbl, *vis_l2_lbl;
 static lv_timer_t *vis_timer;
-static vis_frame_t vis_frame;          /* latest analysis, written by player thread */
-static atomic_bool vis_updated;        /* set when a fresh frame is ready */
+static vis_frame_t vis_frame;          /* latest analysis, computed by the GUI thread */
+static atomic_bool vis_updated;        /* GUI: a repaint is requested (e.g. style change) */
+static int16_t     vis_acc[VIS_FFT];   /* raw PCM: player fills, GUI analyses (no FFT on player) */
+static atomic_bool vis_raw_ready;      /* player -> GUI: one full analysis frame is ready */
 
 /* L2 ring buffer: SPSC (feeder writes, player reads), indices in samples.
  * head/tail are monotonic 32-bit counters; used = head - tail (mod handled by
@@ -346,11 +350,11 @@ static void vis_init_freqs(void) {
     }
 }
 
+/* Player thread: copy raw samples only. NO floating point / FFT here -- the
+ * player must stay real-time so the speaker queue never starves. Once a full
+ * analysis window is collected, hand it to the GUI thread to analyse. */
 static void vis_feed(const int16_t *s, size_t n, int delay_ms, int l2_ms) {
-    static int16_t acc[VIS_FFT];
-    static int    acc_n;
-    static float  smooth[VIS_BANDS];
-    int k, b;
+    static int acc_n;
 
     vis_frame.delay_ms = delay_ms;
     vis_frame.l2_ms = l2_ms;
@@ -361,50 +365,68 @@ static void vis_feed(const int16_t *s, size_t n, int delay_ms, int l2_ms) {
     vis_frame.quality = q;
 
     for (size_t i = 0; i < n; i++) {
-        acc[acc_n++] = s[i];
-        if (acc_n < VIS_FFT) continue;
-        acc_n = 0;
-
-        for (b = 0; b < VIS_BANDS; b++) {
-            float coeff = VIS_COEFF[b];
-            float q1 = 0, q2 = 0;
-            for (k = 0; k < VIS_FFT; k++) {
-                float v = acc[k] / 32768.0f;
-                float q0 = v + coeff * q1 - q2;
-                q2 = q1; q1 = q0;
-            }
-            float power = q1 * q1 + q2 * q2 - coeff * q1 * q2;
-            float mag   = sqrtf(power > 0 ? power : 0) / (VIS_FFT / 2.0f);
-            float db    = 20.0f * log10f(mag + 1e-7f);
-            float v     = (db + 62.0f) / 62.0f;           /* -62..0 dB -> 0..1 */
-            if (v < 0) v = 0; else if (v > 1) v = 1;
-            v *= 1.0f + 0.85f * (float)b / (VIS_BANDS - 1); /* gentle high-band lift */
-            if (v > 1) v = 1;
-            smooth[b] += (v - smooth[b]) * 0.4f;           /* temporal smoothing */
-            vis_frame.bands[b] = smooth[b];
+        vis_acc[acc_n++] = s[i];
+        if (acc_n >= VIS_FFT) {
+            acc_n = 0;
+            atomic_store(&vis_raw_ready, true);   /* let the GUI analyse this window */
         }
-
-        float sum = 0;
-        for (k = 0; k < VIS_FFT; k++) { float v = acc[k] / 32768.0f; sum += v * v; }
-        float rms = sqrtf(sum / VIS_FFT);
-        float lv  = (20.0f * log10f(rms + 1e-7f) + 46.0f) / 46.0f;
-        if (lv < 0) lv = 0; else if (lv > 1) lv = 1;
-        vis_frame.level += (lv - vis_frame.level) * 0.3f;
-
-        /* real time-domain waveform: downsample this frame's 512 samples to 64 points */
-        static int wphase;
-        for (int w = 0; w < VIS_WAVE_N; w++) {
-            int idx = (w * VIS_FFT / VIS_WAVE_N + wphase) % VIS_FFT;
-            float samp = acc[idx] / 32768.0f;
-            vis_frame.wave[w] += (samp - vis_frame.wave[w]) * 0.5f;   /* light smoothing */
-        }
-        wphase = (wphase + 3) % VIS_FFT;   /* slowly slide the window for motion */
-
-        atomic_store(&vis_updated, true);
     }
 }
 
+/* GUI thread: the heavy Goertzel spectrum + level + waveform analysis. Runs
+ * on the timer, NOT on the audio player, so it can never stall the playback. */
+static void vis_analyze(void) {
+    static float smooth[VIS_BANDS];
+    static int   wphase;
+    int k, b;
+
+    for (b = 0; b < VIS_BANDS; b++) {
+        float coeff = VIS_COEFF[b];
+        float q1 = 0, q2 = 0;
+        for (k = 0; k < VIS_FFT; k++) {
+            float v = vis_acc[k] / 32768.0f;
+            float q0 = v + coeff * q1 - q2;
+            q2 = q1; q1 = q0;
+        }
+        float power = q1 * q1 + q2 * q2 - coeff * q1 * q2;
+        float mag   = sqrtf(power > 0 ? power : 0) / (VIS_FFT / 2.0f);
+        float db    = 20.0f * log10f(mag + 1e-7f);
+        float v     = (db + 62.0f) / 62.0f;
+        if (v < 0) v = 0; else if (v > 1) v = 1;
+        v *= 1.0f + 0.85f * (float)b / (VIS_BANDS - 1);
+        if (v > 1) v = 1;
+        smooth[b] += (v - smooth[b]) * 0.4f;
+        vis_frame.bands[b] = smooth[b];
+    }
+
+    float sum = 0;
+    for (k = 0; k < VIS_FFT; k++) { float v = vis_acc[k] / 32768.0f; sum += v * v; }
+    float rms = sqrtf(sum / VIS_FFT);
+    float lv  = (20.0f * log10f(rms + 1e-7f) + 46.0f) / 46.0f;
+    if (lv < 0) lv = 0; else if (lv > 1) lv = 1;
+    vis_frame.level += (lv - vis_frame.level) * 0.3f;
+
+    for (int w = 0; w < VIS_WAVE_N; w++) {
+        int idx = (w * VIS_FFT / VIS_WAVE_N + wphase) % VIS_FFT;
+        float samp = vis_acc[idx] / 32768.0f;
+        vis_frame.wave[w] += (samp - vis_frame.wave[w]) * 0.5f;
+    }
+    wphase = (wphase + 3) % VIS_FFT;
+}
+
 static void play_done_cb(void *arg);
+
+/* Give the audio feeder a real-time edge over ffmpeg decoding and LVGL drawing,
+ * so the speaker queue is always topped up first. Best-effort: ignored if the
+ * platform denies it. */
+static void vis_boost_thread(void) {
+    struct sched_param sp;
+    int policy = SCHED_RR;
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) {
+        sp.sched_priority = sched_get_priority_min(SCHED_RR) + 2;
+        pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+    }
+}
 
 static void *play_thread(void *arg) {
     play_job_t  job = *(play_job_t *)arg;
@@ -414,6 +436,7 @@ static void *play_thread(void *arg) {
     bool        started = false;
 
     free(arg);
+    vis_boost_thread();
     audio_listen_begin(AUDIO_USER_STATION);
 
     pid_t pid = spawn_helper(argv, &fd);
@@ -1264,7 +1287,11 @@ static void vis_gauge_fill(lv_obj_t *bar, int w, int h, lv_color_t c) {
 static void vis_timer_cb(lv_timer_t *t) {
     (void)t;
     if (!vis_on || !vis_scr) return;
-    if (!atomic_exchange(&vis_updated, false)) return;
+    /* Analyse on the GUI thread (never the player), then redraw. */
+    bool fresh = atomic_exchange(&vis_raw_ready, false);
+    atomic_store(&vis_updated, false);
+    if (!fresh) return;
+    vis_analyze();
 
     static float peaks[VIS_BANDS];
     int maxh = VIS_H - 34;
