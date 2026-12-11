@@ -24,6 +24,7 @@
 #include "msg_box.h"
 #include "radio.h"
 #include "scheduler.h"
+#include "screen_light.h"
 #include "smeter.h"
 #include "styles.h"
 #include "theme.h"
@@ -85,15 +86,21 @@
 #define RING_PREFILL  (RING_RATE * 1)                     /* start after ~1 s buffered */
 #define STYLE_FILE    BOARD_DATA "/iradio/vis_style.txt"  /* persisted visualiser style */
 
-#define VIS_STYLE_SPECTRUM 0
-#define VIS_STYLE_WAVE     1
-#define VIS_STYLE_RING     2
-#define VIS_STYLE_LEVEL    3
-#define VIS_STYLE_MIRROR   4
+/* Five visually distinct styles: each uses a different geometry, not just colour */
+#define VIS_STYLE_SPECTRUM 0    /* rising spectrum bars + peak hold */
+#define VIS_STYLE_WATERFALL 1   /* scrolling spectrum history heat-map */
+#define VIS_STYLE_WAVE     2    /* real audio waveform curve */
+#define VIS_STYLE_RING     3    /* circular radial spectrum */
+#define VIS_STYLE_METER    4    /* segmented LED level meter */
 #define VIS_STYLE_COUNT    5
+
+#define VIS_WAVE_N    64                 /* waveform sample points */
+#define VIS_HIST_COLS 32                 /* waterfall: frequency columns */
+#define VIS_HIST_ROWS 8                  /* waterfall: time rows */
 
 typedef struct {
     float   bands[VIS_BANDS];         /* 0..1 smoothed spectrum, low..high */
+    float   wave[VIS_WAVE_N];         /* -1..1 real time-domain waveform */
     float   level;                    /* 0..1 overall audio level */
     int     kbps;                     /* stream bitrate, 0 if unknown */
     int     delay_ms;                 /* L1 audio buffer delay: low = healthy stream */
@@ -142,6 +149,11 @@ static bool        vis_on;             /* full-screen analyser visible */
 static lv_obj_t   *vis_scr;            /* the overlay */
 static lv_obj_t   *vis_bars[VIS_BANDS];
 static lv_obj_t   *vis_peak[VIS_BANDS];
+static lv_obj_t   *vis_wave[VIS_WAVE_N];              /* waveform curve dots */
+static lv_obj_t   *vis_grid[VIS_HIST_ROWS][VIS_HIST_COLS]; /* waterfall heat-map cells */
+static lv_obj_t   *vis_ring[VIS_BANDS];               /* radial spectrum spokes */
+static lv_obj_t   *vis_ring_core;                     /* centre of the ring */
+static lv_obj_t   *vis_meter_seg[24];                 /* LED meter segments */
 static lv_obj_t   *vis_level, *vis_lvl_lbl, *vis_q_lbl, *vis_meta_lbl, *vis_title, *vis_sub;
 static lv_obj_t   *vis_hist;           /* waterfall of past spectra */
 static lv_obj_t   *vis_l1_bar, *vis_l2_bar;   /* two-stage buffer gauges */
@@ -378,6 +390,16 @@ static void vis_feed(const int16_t *s, size_t n, int delay_ms, int l2_ms) {
         float lv  = (20.0f * log10f(rms + 1e-7f) + 46.0f) / 46.0f;
         if (lv < 0) lv = 0; else if (lv > 1) lv = 1;
         vis_frame.level += (lv - vis_frame.level) * 0.3f;
+
+        /* real time-domain waveform: downsample this frame's 512 samples to 64 points */
+        static int wphase;
+        for (int w = 0; w < VIS_WAVE_N; w++) {
+            int idx = (w * VIS_FFT / VIS_WAVE_N + wphase) % VIS_FFT;
+            float samp = acc[idx] / 32768.0f;
+            vis_frame.wave[w] += (samp - vis_frame.wave[w]) * 0.5f;   /* light smoothing */
+        }
+        wphase = (wphase + 3) % VIS_FFT;   /* slowly slide the window for motion */
+
         atomic_store(&vis_updated, true);
     }
 }
@@ -1042,6 +1064,7 @@ static void vis_build(lv_obj_t *parent) {
     lv_obj_set_style_border_opa(panel, LV_OPA_60, 0);
     lv_obj_set_style_radius(panel, 6, 0);
 
+    /* ---- style 0: rising spectrum bars + peak hold ---- */
     int bw = VIS_BAR_W, gap = VIS_GAP;
     int x0 = (VIS_W - (VIS_BANDS * bw + (VIS_BANDS - 1) * gap)) / 2;
     for (int b = 0; b < VIS_BANDS; b++) {
@@ -1062,6 +1085,65 @@ static void vis_build(lv_obj_t *parent) {
         lv_obj_set_style_bg_color(vis_peak[b], TC(text_head), 0);
         lv_obj_set_style_bg_opa(vis_peak[b], LV_OPA_COVER, 0);
         lv_obj_clear_flag(vis_peak[b], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    /* ---- style 1: waterfall heat-map (columns = frequency, rows = time) ---- */
+    int cw = VIS_W / VIS_HIST_COLS, ch = VIS_H / VIS_HIST_ROWS;
+    for (int r = 0; r < VIS_HIST_ROWS; r++) {
+        for (int c = 0; c < VIS_HIST_COLS; c++) {
+            vis_grid[r][c] = lv_obj_create(panel);
+            lv_obj_remove_style_all(vis_grid[r][c]);
+            lv_obj_set_size(vis_grid[r][c], cw - 1, ch - 1);
+            lv_obj_set_pos(vis_grid[r][c], c * cw, r * ch);
+            lv_obj_set_style_bg_color(vis_grid[r][c], TC(bg), 0);
+            lv_obj_set_style_bg_opa(vis_grid[r][c], LV_OPA_COVER, 0);
+            lv_obj_clear_flag(vis_grid[r][c], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        }
+    }
+
+    /* ---- style 2: real waveform curve, drawn as a row of linked dots ---- */
+    int wstep = VIS_W / VIS_WAVE_N;
+    for (int w = 0; w < VIS_WAVE_N; w++) {
+        vis_wave[w] = lv_obj_create(panel);
+        lv_obj_remove_style_all(vis_wave[w]);
+        lv_obj_set_size(vis_wave[w], wstep + 1, 4);
+        lv_obj_set_pos(vis_wave[w], w * wstep, VIS_H / 2);
+        lv_obj_set_style_radius(vis_wave[w], 2, 0);
+        lv_obj_set_style_bg_color(vis_wave[w], TC(accent), 0);
+        lv_obj_set_style_bg_opa(vis_wave[w], LV_OPA_COVER, 0);
+        lv_obj_clear_flag(vis_wave[w], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    /* ---- style 3: circular radial spectrum ---- */
+    vis_ring_core = lv_obj_create(panel);
+    lv_obj_remove_style_all(vis_ring_core);
+    lv_obj_set_size(vis_ring_core, 16, 16);
+    lv_obj_set_pos(vis_ring_core, VIS_W / 2 - 8, VIS_H / 2 - 8);
+    lv_obj_set_style_radius(vis_ring_core, 8, 0);
+    lv_obj_set_style_bg_color(vis_ring_core, TC(accent), 0);
+    lv_obj_set_style_bg_opa(vis_ring_core, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(vis_ring_core, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    for (int b = 0; b < VIS_BANDS; b++) {
+        vis_ring[b] = lv_obj_create(panel);
+        lv_obj_remove_style_all(vis_ring[b]);
+        lv_obj_set_size(vis_ring[b], 7, 7);
+        lv_obj_set_style_radius(vis_ring[b], 3, 0);
+        lv_obj_set_style_bg_color(vis_ring[b], TC(accent), 0);
+        lv_obj_set_style_bg_opa(vis_ring[b], LV_OPA_COVER, 0);
+        lv_obj_clear_flag(vis_ring[b], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    /* ---- style 4: segmented LED level meter ---- */
+    int mseg = 24, mw = VIS_W / mseg;
+    for (int i = 0; i < mseg; i++) {
+        vis_meter_seg[i] = lv_obj_create(panel);
+        lv_obj_remove_style_all(vis_meter_seg[i]);
+        lv_obj_set_size(vis_meter_seg[i], mw - 2, 4 * VIS_H / 5);
+        lv_obj_set_pos(vis_meter_seg[i], i * mw + 1, VIS_H / 10);
+        lv_obj_set_style_radius(vis_meter_seg[i], 2, 0);
+        lv_obj_set_style_bg_color(vis_meter_seg[i], TC(side), 0);
+        lv_obj_set_style_bg_opa(vis_meter_seg[i], LV_OPA_20, 0);
+        lv_obj_clear_flag(vis_meter_seg[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
 
     /* level meter + quality */
@@ -1128,12 +1210,41 @@ static void vis_build(lv_obj_t *parent) {
 /* style caption strings */
 static const char *vis_style_name(int s) {
     switch (s) {
-        case VIS_STYLE_WAVE:   return "Wave";
-        case VIS_STYLE_RING:   return "Pulse";
-        case VIS_STYLE_LEVEL:  return "Meter";
-        case VIS_STYLE_MIRROR: return "Mirror";
-        default:               return "Spectrum";
+        case VIS_STYLE_WATERFALL: return _("Waterfall");
+        case VIS_STYLE_WAVE:      return _("Wave");
+        case VIS_STYLE_RING:      return _("Ring");
+        case VIS_STYLE_METER:     return _("Meter");
+        default:                  return _("Spectrum");
     }
+}
+
+/* Hide/show an object without the set_hidden helper (may be absent in this LVGL). */
+static inline void vis_hide(lv_obj_t *o, bool hide) {
+    if (!o) return;
+    if (hide) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else      lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* Show only the objects belonging to the selected style. */
+static void vis_style_visibility(void) {
+    bool spec = vis_style == VIS_STYLE_SPECTRUM;
+    bool wf   = vis_style == VIS_STYLE_WATERFALL;
+    bool wav  = vis_style == VIS_STYLE_WAVE;
+    bool ring = vis_style == VIS_STYLE_RING;
+    bool met  = vis_style == VIS_STYLE_METER;
+    for (int b = 0; b < VIS_BANDS; b++) {
+        vis_hide(vis_bars[b], !spec);
+        vis_hide(vis_peak[b], !spec);
+        vis_hide(vis_ring[b], !ring);
+    }
+    for (int r = 0; r < VIS_HIST_ROWS; r++)
+        for (int c = 0; c < VIS_HIST_COLS; c++)
+            vis_hide(vis_grid[r][c], !wf);
+    for (int w = 0; w < VIS_WAVE_N; w++)
+        vis_hide(vis_wave[w], !wav);
+    for (int i = 0; i < 24; i++)
+        vis_hide(vis_meter_seg[i], !met);
+    vis_hide(vis_ring_core, !ring);
 }
 
 /* helper: set a small gauge fill (creates its child once) */
@@ -1157,71 +1268,96 @@ static void vis_timer_cb(lv_timer_t *t) {
 
     static float peaks[VIS_BANDS];
     int maxh = VIS_H - 34;
-    int mid  = (VIS_BASE - VIS_Y) / 2;    /* vertical centre for wave/mirror */
-    for (int b = 0; b < VIS_BANDS; b++) {
-        float v = vis_frame.bands[b];
-        int h = (int)(v * maxh);
-        if (h < 2) h = 2;
+    int mid  = (VIS_BASE - VIS_Y) / 2;
 
-        switch (vis_style) {
-            case VIS_STYLE_WAVE: {
-                /* waveform: bars centred on the middle line, cyan pulse */
-                int y = mid - h / 2;
-                lv_obj_set_height(vis_bars[b], h);
-                lv_obj_set_y(vis_bars[b], y);
-                lv_obj_set_style_bg_color(vis_bars[b], lv_color_hsv_to_rgb((uint16_t)(185 + v * 40), 80, 100), 0);
-                break;
-            }
-            case VIS_STYLE_RING: {
-                /* pulse: height from centre, hue cycles around the band index */
-                lv_obj_set_height(vis_bars[b], h);
-                lv_obj_set_y(vis_bars[b], mid - h / 2);
-                lv_obj_set_style_bg_color(vis_bars[b], lv_color_hsv_to_rgb((uint16_t)((b * 11 + (int)(v * 60)) % 360), 90, 100), 0);
-                break;
-            }
-            case VIS_STYLE_LEVEL: {
-                /* LED meter: quantised levels, green->amber->red by band position */
-                int seg = (int)(v * 8);           /* 8 steps */
-                int qh  = seg * (maxh / 8);
-                if (qh < 2) qh = 2;
-                lv_obj_set_height(vis_bars[b], qh);
-                lv_obj_set_y(vis_bars[b], (VIS_BASE - VIS_Y) - qh);
-                lv_obj_set_style_bg_color(vis_bars[b],
-                    seg >= 7 ? lv_color_hsv_to_rgb(0, 90, 100) :
-                    seg >= 5 ? lv_color_hsv_to_rgb(45, 90, 100) :
-                               lv_color_hsv_to_rgb(130, 85, 100), 0);
-                break;
-            }
-            case VIS_STYLE_MIRROR: {
-                /* mirror: top half up from centre, bottom half reflected down */
-                int y = (b % 2 == 0) ? (mid - h) : mid;
-                lv_obj_set_height(vis_bars[b], h);
-                lv_obj_set_y(vis_bars[b], y);
-                lv_obj_set_style_bg_color(vis_bars[b], vis_bar_color(b, v), 0);
-                break;
-            }
-            default: {  /* VIS_STYLE_SPECTRUM */
+    switch (vis_style) {
+        /* ---- 0: rising spectrum bars + falling peak markers ---- */
+        case VIS_STYLE_SPECTRUM: {
+            for (int b = 0; b < VIS_BANDS; b++) {
+                float v = vis_frame.bands[b];
+                int h = (int)(v * maxh); if (h < 2) h = 2;
                 lv_obj_set_height(vis_bars[b], h);
                 lv_obj_set_y(vis_bars[b], (VIS_BASE - VIS_Y) - h);
                 lv_obj_set_style_bg_color(vis_bars[b], vis_bar_color(b, v), 0);
-                break;
+                if (v >= peaks[b]) peaks[b] = v; else peaks[b] -= 0.02f;
+                if (peaks[b] < v) peaks[b] = v; if (peaks[b] < 0) peaks[b] = 0;
+                lv_obj_set_y(vis_peak[b], (VIS_BASE - VIS_Y) - (int)(peaks[b] * maxh) - 3);
+                lv_obj_set_style_bg_opa(vis_peak[b], peaks[b] > 0.02f ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
             }
+            break;
         }
-
-        /* peak markers only for spectrum + mirror */
-        if (vis_style == VIS_STYLE_SPECTRUM || vis_style == VIS_STYLE_MIRROR) {
-            if (v >= peaks[b]) peaks[b] = v;
-            else peaks[b] -= 0.02f;
-            if (peaks[b] < v) peaks[b] = v;
-            if (peaks[b] < 0) peaks[b] = 0;
-            int py = (vis_style == VIS_STYLE_MIRROR && b % 2)
-                     ? mid + 2
-                     : (VIS_BASE - VIS_Y) - (int)(peaks[b] * maxh) - 3;
-            if (vis_style == VIS_STYLE_MIRROR && b % 2 == 0) py = mid - (int)(peaks[b] * maxh) - 3;
-            lv_obj_set_y(vis_peak[b], py);
-            lv_obj_set_style_bg_opa(vis_peak[b], peaks[b] > 0.02f ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        } else {
-            lv_obj_set_style_bg_opa(vis_peak[b], LV_OPA_TRANSP, 0);
+        /* ---- 1: waterfall: newest spectrum at row 0, older rows scroll down ---- */
+        case VIS_STYLE_WATERFALL: {
+            static float hist[VIS_HIST_ROWS][VIS_HIST_COLS];
+            for (int r = VIS_HIST_ROWS - 1; r > 0; r--)
+                memmove(hist[r], hist[r - 1], sizeof(hist[r]));
+            for (int c = 0; c < VIS_HIST_COLS; c++) {
+                int b = c * VIS_BANDS / VIS_HIST_COLS;
+                hist[0][c] = vis_frame.bands[b];
+            }
+            for (int r = 0; r < VIS_HIST_ROWS; r++) {
+                for (int c = 0; c < VIS_HIST_COLS; c++) {
+                    float v = hist[r][c];
+                    /* newest bright, older dimmed; hue blue->cyan->green->yellow->red */
+                    float fade = 1.0f - (float)r / (VIS_HIST_ROWS + 2);
+                    uint16_t hue = (uint16_t)((1.0f - v) * 240.0f) % 360;
+                    lv_color_t col = lv_color_hsv_to_rgb(hue, 90, (uint8_t)(100 * fade * (0.35f + 0.65f * v)));
+                    lv_obj_set_style_bg_color(vis_grid[r][c], col, 0);
+                }
+            }
+            break;
+        }
+        /* ---- 2: real audio waveform as a linked dot curve ---- */
+        case VIS_STYLE_WAVE: {
+            int amp = VIS_H / 2 - 6;
+            for (int w = 0; w < VIS_WAVE_N; w++) {
+                float s = vis_frame.wave[w];
+                int y = mid - (int)(s * amp) - 2;
+                if (y < 2) y = 2; else if (y > VIS_H - 6) y = VIS_H - 6;
+                lv_obj_set_y(vis_wave[w], y);
+                uint16_t hue = s >= 0 ? 175 : 210;             /* cyan up, blue down */
+                lv_obj_set_style_bg_color(vis_wave[w], lv_color_hsv_to_rgb(hue, 85, 100), 0);
+                int hh = 3 + (int)(fabsf(s) * 5);
+                lv_obj_set_height(vis_wave[w], hh);
+            }
+            break;
+        }
+        /* ---- 3: circular radial spectrum, spokes around a pulsing core ---- */
+        case VIS_STYLE_RING: {
+            const float PI = 3.14159265f;
+            int cx = VIS_W / 2, cy = VIS_H / 2;
+            int r0 = 22, span = VIS_H / 2 - r0 - 6;
+            for (int b = 0; b < VIS_BANDS; b++) {
+                float v = vis_frame.bands[b];
+                float a = (float)b * 2.0f * PI / VIS_BANDS - PI / 2;
+                int rad = r0 + (int)(v * span);
+                int x = cx + (int)(cosf(a) * rad) - 3;
+                int y = cy + (int)(sinf(a) * rad) - 3;
+                lv_obj_set_pos(vis_ring[b], x, y);
+                lv_obj_set_style_bg_color(vis_ring[b], vis_bar_color(b, v), 0);
+            }
+            int cr = 12 + (int)(vis_frame.level * 14);
+            lv_obj_set_size(vis_ring_core, cr, cr);
+            lv_obj_set_pos(vis_ring_core, cx - cr / 2, cy - cr / 2);
+            lv_obj_set_style_bg_color(vis_ring_core, lv_color_hsv_to_rgb(190, 70, 100), 0);
+            break;
+        }
+        /* ---- 4: segmented LED level meter, green->amber->red ---- */
+        case VIS_STYLE_METER: {
+            int lit = (int)(vis_frame.level * 24);
+            if (lit > 24) lit = 24;
+            for (int i = 0; i < 24; i++) {
+                if (i < lit) {
+                    lv_color_t col = i >= 20 ? lv_color_hsv_to_rgb(0, 90, 100) :
+                                     i >= 15 ? lv_color_hsv_to_rgb(45, 90, 100) :
+                                              lv_color_hsv_to_rgb(130, 85, 100);
+                    lv_obj_set_style_bg_color(vis_meter_seg[i], col, 0);
+                    lv_obj_set_style_bg_opa(vis_meter_seg[i], LV_OPA_COVER, 0);
+                } else {
+                    lv_obj_set_style_bg_opa(vis_meter_seg[i], LV_OPA_20, 0);
+                }
+            }
+            break;
         }
     }
 
@@ -1286,10 +1422,12 @@ static void vis_show(bool on) {
         lv_label_set_text(vis_sub, ptitle[0] ? ptitle : _("Internet stream"));
         lv_obj_clear_flag(vis_scr, LV_OBJ_FLAG_HIDDEN);
         if (!vis_timer) vis_timer = lv_timer_create(vis_timer_cb, 60, NULL);
+        backlight_viewers(true);   /* keep the panel lit, no screensaver over the visualiser */
     } else {
         lv_obj_add_flag(vis_scr, LV_OBJ_FLAG_HIDDEN);
         if (vis_timer) { lv_timer_del(vis_timer); vis_timer = NULL; }
         atomic_store(&vis_updated, false);
+        backlight_viewers(false);  /* restore the normal idle/screensaver behaviour */
     }
 }
 
@@ -1299,11 +1437,12 @@ static void vis_update(void) {
     if (ptitle[0]) lv_label_set_text(vis_sub, ptitle);
 }
 
-/* Refresh the style caption and redraw with the new style on next frame. */
+/* Refresh the style caption, switch visible objects, redraw on next frame. */
 static void vis_style_apply(void) {
     if (vis_style_lbl)
         lv_label_set_text_fmt(vis_style_lbl, "%s %d/%d: %s   < >", _("Style"), vis_style + 1,
                               VIS_STYLE_COUNT, vis_style_name(vis_style));
+    vis_style_visibility();
     atomic_store(&vis_updated, true);
 }
 
@@ -1395,6 +1534,7 @@ static void destruct_cb(void) {
         status_timer = NULL;
     }
     if (vis_timer) { lv_timer_del(vis_timer); vis_timer = NULL; }
+    if (vis_on) backlight_viewers(false);   /* restore screensaver if closed while full-screen */
     vis_on = false;
     vis_scr = NULL;
     play_gen++;
